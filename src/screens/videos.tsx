@@ -107,23 +107,107 @@ const VIDEO_CACHE_DIR = FileSystem.cacheDirectory + 'video-cache/';
 // ✅ NEW: sound that starts INSTANTLY. Songs of the posts you are about to see are loaded ahead of time and kept
 // ready in a small pool, so when a post appears its song just starts — before, the song only began downloading
 // after the post was already on screen (that was the few seconds of waiting).
+// ✅ NEW: songs are SAVED on the phone the first time they play. Come back to the post later — even with the
+// internet off — and the song starts instantly from the saved file. (Keeps the newest 60 songs, max 15 MB each.)
+const MUSIC_CACHE_DIR  = FileSystem.cacheDirectory + 'music-cache/';
+const MUSIC_MAX_FILES  = 60;
+const MUSIC_MAX_BYTES  = 15 * 1024 * 1024;
+const MUSIC_FILES      = new Set<string>();                  // names of songs saved on the phone
+const musicDownloads   = new Map<string, Promise<void>>();   // downloads running right now
+const musicFileName = (url: string) => {
+  let h = 5381;
+  for (let i = 0; i < url.length; i++) h = ((h << 5) + h + url.charCodeAt(i)) | 0;
+  const m = url.split('?')[0].match(/\.(mp3|m4a|aac|wav|ogg|mp4)$/i);
+  return `${(h >>> 0).toString(36)}_${url.length.toString(36)}.${(m ? m[1] : 'mp3').toLowerCase()}`;
+};
+const cachedMusicUri = (url: string): string | null => {
+  const n = musicFileName(url);
+  return MUSIC_FILES.has(n) ? MUSIC_CACHE_DIR + n : null;
+};
+(async () => {                                               // learn what is already saved, as the app starts
+  try {
+    await FileSystem.makeDirectoryAsync(MUSIC_CACHE_DIR, { intermediates: true }).catch(() => {});
+    for (const n of await FileSystem.readDirectoryAsync(MUSIC_CACHE_DIR)) {
+      if (n.endsWith('.part')) FileSystem.deleteAsync(MUSIC_CACHE_DIR + n, { idempotent: true }).catch(() => {});
+      else MUSIC_FILES.add(n);
+    }
+  } catch {}
+})();
+async function trimMusicCache() {
+  try {
+    const names = (await FileSystem.readDirectoryAsync(MUSIC_CACHE_DIR)).filter(n => !n.endsWith('.part'));
+    if (names.length <= MUSIC_MAX_FILES) return;
+    const infos = await Promise.all(names.map(async n => ({ n, t: ((await FileSystem.getInfoAsync(MUSIC_CACHE_DIR + n)) as any).modificationTime || 0 })));
+    infos.sort((a, b) => a.t - b.t);                          // oldest first
+    for (const x of infos.slice(0, names.length - MUSIC_MAX_FILES)) {
+      await FileSystem.deleteAsync(MUSIC_CACHE_DIR + x.n, { idempotent: true });
+      MUSIC_FILES.delete(x.n);
+    }
+  } catch {}
+}
+function cacheMusic(url: string): Promise<void> {
+  if (cachedMusicUri(url)) return Promise.resolve();
+  const running = musicDownloads.get(url);
+  if (running) return running;
+  const name = musicFileName(url), path = MUSIC_CACHE_DIR + name, tmp = path + '.part';
+  const job = (async () => {
+    try {
+      await FileSystem.makeDirectoryAsync(MUSIC_CACHE_DIR, { intermediates: true }).catch(() => {});
+      const r = await FileSystem.downloadAsync(url, tmp);
+      if (r.status !== 200) { await FileSystem.deleteAsync(tmp, { idempotent: true }); return; }
+      const info: any = await FileSystem.getInfoAsync(tmp);
+      if (!info.exists || (info.size && info.size > MUSIC_MAX_BYTES)) { await FileSystem.deleteAsync(tmp, { idempotent: true }); return; }
+      await FileSystem.moveAsync({ from: tmp, to: path });    // only a COMPLETE file ever gets its real name
+      MUSIC_FILES.add(name);
+      trimMusicCache();
+    } catch { try { await FileSystem.deleteAsync(tmp, { idempotent: true }); } catch {} }
+    finally { musicDownloads.delete(url); }
+  })();
+  musicDownloads.set(url, job);
+  return job;
+}
+
 const MUSIC_POOL = new Map<string, AudioPlayer>();       // url → player that is already loading / loaded
+const MUSIC_POOL_LOCAL = new Set<string>();              // pool players that play the SAVED file (not the internet)
 function acquireMusicPlayer(url: string): AudioPlayer {
   const ready = MUSIC_POOL.get(url);
-  if (ready) { MUSIC_POOL.delete(url); MUSIC_POOL.set(url, ready); return ready; }   // most-recent last
-  const player = createAudioPlayer({ uri: url });
+  if (ready) {
+    // this player was started from the internet, but the song has been saved since → switch to the saved file,
+    // so it keeps working with no internet and starts instantly
+    if (!MUSIC_POOL_LOCAL.has(url) && cachedMusicUri(url)) {
+      let busy = false; try { busy = !!(ready as any).playing; } catch {}
+      if (!busy) {
+        try { ready.pause(); ready.remove(); } catch {}
+        MUSIC_POOL.delete(url);
+      } else { MUSIC_POOL.delete(url); MUSIC_POOL.set(url, ready); return ready; }
+    } else { MUSIC_POOL.delete(url); MUSIC_POOL.set(url, ready); return ready; }   // most-recent last
+  }
+  // ✅ if this song is already saved on the phone, play the SAVED file (instant, works with no internet);
+  // otherwise stream it now and save it in the background for next time
+  const local = cachedMusicUri(url);
+  const player = createAudioPlayer({ uri: local || url });
+  if (!local) cacheMusic(url);
+  if (local) MUSIC_POOL_LOCAL.add(url); else MUSIC_POOL_LOCAL.delete(url);
   MUSIC_POOL.set(url, player);
   while (MUSIC_POOL.size > 5) {                                  // keep only a few (they hold phone resources)
     const oldest = MUSIC_POOL.keys().next().value as string;
     try { MUSIC_POOL.get(oldest)?.pause(); MUSIC_POOL.get(oldest)?.remove(); } catch {}
-    MUSIC_POOL.delete(oldest);
+    MUSIC_POOL.delete(oldest); MUSIC_POOL_LOCAL.delete(oldest);
   }
   return player;
 }
 function releaseMusicPlayer(player: AudioPlayer | null) {        // stop it but keep it ready for a quick return
   try { player?.pause(); } catch {}
 }
-function prefetchMusic(urls: string[]) { urls.forEach(u => { if (u) { try { acquireMusicPlayer(u); } catch {} } }); }
+function prefetchMusic(urls: string[]) {
+  urls.forEach(u => {
+    if (!u) return;
+    if (cachedMusicUri(u)) { try { acquireMusicPlayer(u); } catch {} return; }          // saved → get its player ready
+    if (NET_IS_SLOW) return;                                                              // 2G/3G: don't pre-download
+    // not saved yet → download it to the phone (no second streaming copy), then build the ready player from the file
+    cacheMusic(u).then(() => { if (cachedMusicUri(u) && !MUSIC_POOL.has(u)) { try { acquireMusicPlayer(u); } catch {} } });
+  });
+}
 // smaller read-ahead on mobile data (Android); a bit more on Wi-Fi
 const videoBufferConfig = () => NET_IS_SLOW
   ? { minBufferMs: 1500, maxBufferMs: 4000, bufferForPlaybackMs: 1000, bufferForPlaybackAfterRebufferMs: 2500 }
