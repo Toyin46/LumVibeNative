@@ -18,7 +18,7 @@ import React, { useEffect, useState, useRef, useCallback, useMemo, memo } from '
 import {
   View, Text, StyleSheet, FlatList, Image, TouchableOpacity, Dimensions,
   ActivityIndicator, Alert, Modal, TextInput, Share, ScrollView, Animated,
-  PanResponder, GestureResponderEvent, RefreshControl, Platform, Linking, Easing,
+  PanResponder, GestureResponderEvent, RefreshControl, Platform, Linking, Easing, ToastAndroid,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -62,15 +62,20 @@ const SEEN_BOOSTS = new Set<string>();   // boosted posts already counted for th
 // (up to 1080px). c_limit never enlarges a small video. If the smaller version is ever unavailable the player falls
 // back to the original file automatically (see raw_media_url / onError below), so nothing stops playing.
 let NET_IS_CELLULAR = false;
-NetInfo.fetch().then(s => { NET_IS_CELLULAR = s.type === 'cellular'; }).catch(() => {});
-NetInfo.addEventListener(s => { NET_IS_CELLULAR = s.type === 'cellular'; });
+let NET_IS_SLOW = false;      // 2G / 3G
+const readNet = (s: any) => {
+  NET_IS_CELLULAR = s.type === 'cellular';
+  NET_IS_SLOW = s.type === 'cellular' && ['2g', '3g'].includes(String(s.details?.cellularGeneration || '').toLowerCase());
+};
+NetInfo.fetch().then(readNet).catch(() => {});
+NetInfo.addEventListener(readNet);
 
 function cdnVideoUrl(url: string | null | undefined): string {
   if (!url) return '';
   if (url.includes('cloudinary.com') && url.includes('/upload/') && !url.includes('q_auto')) {
     const idx = url.indexOf('/upload/');
     const isVideo = url.includes('/video/upload/');
-    const t = !isVideo ? 'q_auto,vc_auto' : (NET_IS_CELLULAR ? 'q_auto:eco,vc_auto,w_720,c_limit' : 'q_auto:good,vc_auto,w_1080,c_limit');
+    const t = !isVideo ? 'q_auto,vc_auto' : (NET_IS_SLOW ? 'q_auto:low,vc_auto,w_480,c_limit' : NET_IS_CELLULAR ? 'q_auto:eco,vc_auto,w_720,c_limit' : 'q_auto:good,vc_auto,w_1080,c_limit');
     return url.slice(0, idx + 8) + t + '/' + url.slice(idx + 8);
   }
   return url;
@@ -98,6 +103,33 @@ function cacheFilenameForUrl(url: string): string {
 }
 
 const VIDEO_CACHE_DIR = FileSystem.cacheDirectory + 'video-cache/';
+
+// ✅ NEW: sound that starts INSTANTLY. Songs of the posts you are about to see are loaded ahead of time and kept
+// ready in a small pool, so when a post appears its song just starts — before, the song only began downloading
+// after the post was already on screen (that was the few seconds of waiting).
+const MUSIC_POOL = new Map<string, AudioPlayer>();       // url → player that is already loading / loaded
+function acquireMusicPlayer(url: string): AudioPlayer {
+  const ready = MUSIC_POOL.get(url);
+  if (ready) { MUSIC_POOL.delete(url); MUSIC_POOL.set(url, ready); return ready; }   // most-recent last
+  const player = createAudioPlayer({ uri: url });
+  MUSIC_POOL.set(url, player);
+  while (MUSIC_POOL.size > 5) {                                  // keep only a few (they hold phone resources)
+    const oldest = MUSIC_POOL.keys().next().value as string;
+    try { MUSIC_POOL.get(oldest)?.pause(); MUSIC_POOL.get(oldest)?.remove(); } catch {}
+    MUSIC_POOL.delete(oldest);
+  }
+  return player;
+}
+function releaseMusicPlayer(player: AudioPlayer | null) {        // stop it but keep it ready for a quick return
+  try { player?.pause(); } catch {}
+}
+function prefetchMusic(urls: string[]) { urls.forEach(u => { if (u) { try { acquireMusicPlayer(u); } catch {} } }); }
+// smaller read-ahead on mobile data (Android); a bit more on Wi-Fi
+const videoBufferConfig = () => NET_IS_SLOW
+  ? { minBufferMs: 1500, maxBufferMs: 4000, bufferForPlaybackMs: 1000, bufferForPlaybackAfterRebufferMs: 2500 }
+  : NET_IS_CELLULAR
+    ? { minBufferMs: 2000, maxBufferMs: 6000, bufferForPlaybackMs: 1000, bufferForPlaybackAfterRebufferMs: 2500 }
+    : { minBufferMs: 3000, maxBufferMs: 10000, bufferForPlaybackMs: 1500, bufferForPlaybackAfterRebufferMs: 3000 };
 
 // Returns the best URI to play RIGHT NOW (local if already cached, remote
 // otherwise) and kicks off a background download to populate the cache for
@@ -837,6 +869,10 @@ const VideoPost = memo(function VideoPost({
   const [playableUri, setPlayableUri] = useState<string>(item.media_url || '');
   const [usedRawFallback, setUsedRawFallback] = useState(false);
   const [videoError,  setVideoError]  = useState(false);
+  const [retryKey,    setRetryKey]    = useState(0);         // changing it reloads the player
+  const [reconnecting, setReconnecting] = useState(false);   // 'poor connection' — we are retrying quietly
+  const [buffering,   setBuffering]   = useState(false);
+  const failCountRef  = useRef(0);
   // ✅ NEW: three-dot menu state
   const [menuVisible,      setMenuVisible]      = useState(false);
   const [boostVisible,     setBoostVisible]     = useState(false);
@@ -915,16 +951,18 @@ const VideoPost = memo(function VideoPost({
     ensureVideoCached(item.media_url).then(localUri => {
       if (cancelled) return;
       if (localUri) setPlayableUri(localUri);
-      else if (isOffline) {
-        // No local copy, and no network to fetch one — this is the exact
-        // "no internet" case rather than some other failure, so surface
-        // that distinction immediately instead of waiting for <Video>'s
-        // own onError to eventually fire.
-        setVideoError(true);
-      }
+      // ✅ CHANGED: with no internet and no saved copy we no longer close the post with an error card.
+      // The top banner says "No internet"; the post keeps its spinner and plays as soon as the network is back.
     });
     return () => { cancelled = true; };
   }, [shouldLoad, item.media_url, isOffline]);
+
+  // ✅ NEW: internet is back → try again straight away
+  useEffect(() => {
+    if (!isOffline && (videoError || reconnecting)) {
+      failCountRef.current = 0; setVideoError(false); setReconnecting(true); setRetryKey(k => k + 1);
+    }
+  }, [isOffline]);
 
   // 🆕 Load the background-music track for this post (if any) once it's
   // actually going to be shown, and unload it when this item is done being
@@ -945,9 +983,9 @@ const VideoPost = memo(function VideoPost({
     let player: AudioPlayer | null = null;
     let sub: { remove: () => void } | null = null;
     try {
-      player = createAudioPlayer({ uri: item.music_url });
+      player = acquireMusicPlayer(item.music_url);      // already loading / loaded → starts instantly
       player.volume = Math.min(Math.max(item.music_volume ?? 0.85, 0), 1);
-      if (startMs > 0) player.seekTo(startMs / 1000);
+      try { player.seekTo(startMs / 1000); } catch {}
       musicPlayerRef.current = player;
       // Start right away if the video is already playing (the sync effect below only
       // re-runs when isPlaying/isMuted change, so a player created AFTER that never got play()).
@@ -976,7 +1014,7 @@ const VideoPost = memo(function VideoPost({
     return () => {
       cancelled = true;
       try { sub?.remove(); } catch {}
-      try { player?.remove(); } catch (e) { console.warn('Background music unload failed:', e); }
+      releaseMusicPlayer(player);
       musicPlayerRef.current = null;
     };
   }, [shouldLoad, item.music_url]);
@@ -1060,6 +1098,7 @@ const VideoPost = memo(function VideoPost({
       <TouchableOpacity style={styles.videoTouchable} onPress={togglePlay} onLongPress={() => onSaveMedia(item)} delayLongPress={500} activeOpacity={0.9}>
         {shouldLoad && !videoError ? (
           <Video
+            key={retryKey}
             ref={videoRef}
             source={{ uri: playableUri || item.media_url || '' }}
             style={videoStyle}
@@ -1082,15 +1121,32 @@ const VideoPost = memo(function VideoPost({
               // internet, bad cache, expired URL, etc.) just showed a
               // silent black screen forever with zero indication of what
               // went wrong. Now shows a clear, dedicated overlay below.
+              // ✅ CHANGED: a failed load on a weak network is retried quietly (a few times, waiting a little
+              // longer each time) while the top banner says the connection is poor. Only a video that
+              // keeps failing on a GOOD connection shows the error card.
+              if (failCountRef.current < 6) {
+                failCountRef.current += 1;
+                setReconnecting(true);
+                setTimeout(() => setRetryKey(k => k + 1), Math.min(1500 * Math.pow(2, failCountRef.current - 1), 12000));
+                return;
+              }
+              setReconnecting(false);
               setVideoError(true);
             }}
+            onBuffer={({ isBuffering }: any) => setBuffering(!!isBuffering)}
+            onReadyForDisplay={() => { failCountRef.current = 0; setReconnecting(false); }}
             ignoreSilentSwitch="ignore"
             disableFocus
             mixWithOthers="mix"
             playInBackground={false}
             playWhenInactive={false}
-            bufferConfig={{ minBufferMs: 3000, maxBufferMs: 10000, bufferForPlaybackMs: 1500, bufferForPlaybackAfterRebufferMs: 3000 }}
+            bufferConfig={videoBufferConfig()}
           />
+        ) : (reconnecting && !videoError) ? (
+          <View style={[videoStyle, { backgroundColor: '#0b0b0b', justifyContent: 'center', alignItems: 'center' }]}>
+            <ActivityIndicator size="large" color="#00ff88" />
+            <Text style={{ color: '#9a9a9a', fontSize: 12, marginTop: 10 }}>Poor connection — retrying…</Text>
+          </View>
         ) : videoError ? (
           // ✅ NEW: clear, specific message instead of a black screen or a
           // raw error — distinguishes "no internet" from any other failure,
@@ -1106,6 +1162,7 @@ const VideoPost = memo(function VideoPost({
             <TouchableOpacity
               style={{ marginTop: 16, backgroundColor: '#00ff88', paddingHorizontal: 20, paddingVertical: 8, borderRadius: 20 }}
               onPress={() => {
+                failCountRef.current = 0; setReconnecting(true); setRetryKey(k => k + 1);
                 setVideoError(false);
                 setPlayableUri(getInitialPlayableUri(item.media_url || ''));
                 ensureVideoCached(item.media_url || '').then(localUri => {
@@ -1120,6 +1177,11 @@ const VideoPost = memo(function VideoPost({
         ) : (
           <View style={[videoStyle, { backgroundColor: '#111', justifyContent: 'center', alignItems: 'center' }]}>
             <ActivityIndicator size="large" color="#00ff88" />
+          </View>
+        )}
+        {buffering && shouldLoad && !videoError && !reconnecting && (
+          <View pointerEvents="none" style={{ position: 'absolute', alignSelf: 'center', top: '46%' }}>
+            <ActivityIndicator size="small" color="#ffffff" />
           </View>
         )}
 
@@ -1677,9 +1739,10 @@ const MediaPost = memo(function MediaPost({
     let sub: { remove: () => void } | null = null;
     try {
       stopCurrentPostAudio?.();                       // stop whatever other post is still playing
-      const myStop = () => { try { sub?.remove(); } catch {} try { player?.pause(); player?.remove(); } catch {} };
+      const myStop = () => { try { sub?.remove(); } catch {} releaseMusicPlayer(player); };
       stopCurrentPostAudio = myStop;
-      player = createAudioPlayer({ uri: audioUrl });
+      player = acquireMusicPlayer(audioUrl);
+      try { player.seekTo(0); } catch {}
       if (kind !== 'voice') player.volume = Math.min(Math.max(item.music_volume ?? 0.85, 0), 1);
       playerRef.current = player;
       sub = player.addListener('playbackStatusUpdate', (status: AudioStatus) => {
@@ -1697,7 +1760,7 @@ const MediaPost = memo(function MediaPost({
     return () => {
       cancelled = true;
       try { sub?.remove(); } catch {}
-      try { player?.pause(); player?.remove(); } catch {}
+      releaseMusicPlayer(player);
       if (playerRef.current === player) playerRef.current = null;
       stopCurrentPostAudio = null;
       setPlaying(false); setPosSec(0);
@@ -2150,9 +2213,13 @@ export default function VideosScreen() {
   const [reportSubmitting,    setReportSubmitting]    = useState(false);
 
   const [isOffline, setIsOffline] = useState(false);
+  const [isSlow, setIsSlow]       = useState(false);
   useEffect(() => {
     const unsub = NetInfo.addEventListener(state => {
-      setIsOffline(!(state.isConnected && state.isInternetReachable));
+      // ✅ CHANGED: only call it offline when the phone really says so. "Not sure yet" (null) is NOT offline —
+      // that is why the red banner used to flash while the internet was fine.
+      setIsOffline(state.isConnected === false || state.isInternetReachable === false);
+      setIsSlow(state.type === 'cellular' && ['2g', '3g'].includes(String((state.details as any)?.cellularGeneration || '').toLowerCase()));
     });
     return () => unsub();
   }, []);
@@ -2738,7 +2805,7 @@ export default function VideosScreen() {
     if (!userId) return;
     if (post.user_id === userId) { Alert.alert('Repost', 'You cannot repost your own post.'); return; }
     const apply = (reposted: boolean, count: number) => {
-      const upd = (p: Post): Post => p.id === post.id ? { ...p, reposted_by_me: reposted, reposts_count: count } : p;
+      const upd = (p: Post): Post => p.id === post.id ? { ...p, reposted_by_me: reposted, reposts_count: count, reposted_by_name: reposted ? 'You' : null } : p;
       setPosts(prev => prev.map(upd));
       setFeedItems(prev => prev.map(item => (!isAd(item) && !isWinnerCard(item)) ? upd(item as Post) : item));
     };
@@ -2747,6 +2814,9 @@ export default function VideosScreen() {
     const { data, error } = await supabase.rpc('toggle_repost', { p_post_id: post.id });
     if (error || !(data as any)?.success) { apply(was, n); Alert.alert('Repost', (data as any)?.error || error?.message || 'Please try again.'); return; }
     apply(!!(data as any).reposted, (data as any).count ?? 0);
+    videoCacheRef.current = null;      // so the next refresh shows the new repost for everyone who follows me
+    const msg = (data as any).reposted ? 'Reposted — your followers will see it in their Following feed' : 'Repost removed';
+    if (Platform.OS === 'android') ToastAndroid.show(msg, ToastAndroid.SHORT); else Alert.alert('Repost', msg);
   }, [userId]);
 
   // ✅ NEW: "use this sound" — opens Create with the song already chosen
@@ -2911,6 +2981,23 @@ export default function VideosScreen() {
     return feedItems.filter(fi => !isAd(fi) && !isWinnerCard(fi) && (followStatusMap.get((fi as Post).user_id) === true || !!(fi as Post).reposted_by_name));
   }, [feedItems, activeFeedTab, followStatusMap]);
 
+  // ✅ NEW: get the songs of the next few posts ready BEFORE they appear (fewer on mobile data)
+  useEffect(() => {
+    if (!activePostId) return;
+    const list: any[] = displayedFeedItems as any[];
+    const idx = list.findIndex(it => it && !isAd(it) && !isWinnerCard(it) && it.id === activePostId);
+    if (idx < 0) return;
+    const ahead = NET_IS_CELLULAR ? 1 : 3;
+    const urls: string[] = [];
+    for (let k = idx; k <= idx + ahead && k < list.length; k++) {
+      const it = list[k];
+      if (!it || isAd(it) || isWinnerCard(it)) continue;
+      const u = it.media_type === 'voice' ? it.media_url : it.music_url;
+      if (u) urls.push(u);
+    }
+    prefetchMusic(urls);
+  }, [activePostId, displayedFeedItems]);
+
   if (loading) return (<View style={styles.loadingContainer}><ActivityIndicator size="large" color="#00ff88" /><Text style={styles.loadingText}>{t.videos.loadingVideos}</Text></View>);
 
   return (
@@ -2919,7 +3006,14 @@ export default function VideosScreen() {
       {isOffline && (
         <View style={{ position: 'absolute', top: 0, left: 0, right: 0, zIndex: 999, backgroundColor: '#ff4444', paddingVertical: 7, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
           <Feather name="wifi-off" size={13} color="#fff" />
-          <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700', flex: 1 }}>No internet — videos may not load</Text>
+          <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700', flex: 1 }}>No internet — videos will play again when you are back online</Text>
+        </View>
+      )}
+      {/* ✅ NEW: slow network — a calm banner, the videos keep playing in data-saver quality */}
+      {!isOffline && isSlow && (
+        <View pointerEvents="none" style={{ position: 'absolute', top: 0, left: 0, right: 0, zIndex: 998, backgroundColor: '#b26a00', paddingVertical: 6, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Feather name="wifi" size={13} color="#fff" />
+          <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700', flex: 1 }}>Slow network — playing in data-saver quality</Text>
         </View>
       )}
       {/* Error banner */}
@@ -3002,7 +3096,7 @@ export default function VideosScreen() {
             <Text style={[styles.feedTabText, activeFeedTab === 'vibe' && styles.feedTabTextActive]}>Vibe</Text>
             {activeFeedTab === 'vibe' && <View style={styles.feedTabIndicator} />}
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => setActiveFeedTab('following')} style={styles.feedTabBtn} activeOpacity={0.8}>
+          <TouchableOpacity onPress={() => { setActiveFeedTab('following'); if (!videoCacheRef.current || Date.now() - videoCacheRef.current.timestamp > 20000) loadVideos(true); }} style={styles.feedTabBtn} activeOpacity={0.8}>
             <Text style={[styles.feedTabText, activeFeedTab === 'following' && styles.feedTabTextActive]}>Following</Text>
             {activeFeedTab === 'following' && <View style={styles.feedTabIndicator} />}
           </TouchableOpacity>
