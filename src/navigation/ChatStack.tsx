@@ -26,6 +26,7 @@ import type { ChatStackParamList } from './ChatStackTypes';
 
 import { MessagesScreen } from '../screens';
 import CowatchScreen    from '@/chat/cowatch';
+import WatchBuddiesScreen from '@/chat/WatchBuddiesScreen';   // ✅ NEW: "AI Match Me" — pick a watch buddy
 import ChatDMScreen     from '../chat/[id]';
 import NewChatScreen    from '../chat/new';
 import NewGroupScreen   from '../chat/new-group';
@@ -56,6 +57,7 @@ export function ChatStack() {
       <Stack.Screen name="Circle"       component={CircleScreen} />
       <Stack.Screen name="CircleSettings" component={CircleSettingsScreen} />
       <Stack.Screen name="Cowatch"      component={CowatchScreen} />
+      <Stack.Screen name="WatchBuddies" component={WatchBuddiesScreen as any} />
     </Stack.Navigator>
   );
 }

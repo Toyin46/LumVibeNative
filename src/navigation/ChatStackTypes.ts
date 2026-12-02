@@ -33,6 +33,7 @@ export type ChatStackParamList = {
   GroupChat:    { id: string };
   Circle:       { id: string };
   Cowatch:      { conversationId: string; otherName: string; otherPhoto: string; isAiMatch?: string; sessionId?: string };
+  WatchBuddies: undefined;   // ✅ NEW
   GroupInfo:    { id: string };
   CircleSettings: { id: string };
 }; 

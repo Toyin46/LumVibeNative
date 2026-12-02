@@ -1162,16 +1162,25 @@ const VideoPost = memo(function VideoPost({
   // registration exactly ('Cowatch', not 'CoWatch').
   const handleAiMatchMe = useCallback(() => {
     setCowatchModalVisible(false);
-    navigation.navigate('Messages', {
-      screen: 'Cowatch',
-      params: { conversationId: '', otherName: '', otherPhoto: '', isAiMatch: 'true' },
-    });
+    // ✅ CHANGED: "AI Match Me" now opens the Watch Buddies list — people matched to your taste
+    // (what you watch, like, comment on), online ones first. Pick one and invite them.
+    navigation.navigate('Messages', { screen: 'WatchBuddies' });
   }, [navigation]);
 
   const handleWatchWithFriends = useCallback(() => {
     setCowatchModalVisible(false);
     navigation.navigate('Messages', { screen: 'MessagesHome' });
   }, [navigation]);
+
+  // ✅ NEW: record how long I watch each video — used to match me with people who watch the same things
+  useEffect(() => {
+    if (!isActive || !item.id || !userId || userId === item.user_id) return;
+    const startedAt = Date.now();
+    return () => {
+      const secs = Math.round((Date.now() - startedAt) / 1000);
+      if (secs >= 2) supabase.rpc('record_watch', { p_post_id: item.id, p_seconds: secs, p_completed: false }).then(() => {}, () => {});
+    };
+  }, [isActive, item.id]);
 
   const videoStyle = { width, height };
 
@@ -1471,7 +1480,7 @@ const VideoPost = memo(function VideoPost({
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={cowatchStyles.optionTitle}>AI Match Me</Text>
-                <Text style={cowatchStyles.optionSubtitle}>Let AI find someone with similar vibes to watch with.</Text>
+                <Text style={cowatchStyles.optionSubtitle}>See who is online with your taste, matched by what you watch and like. Invite them.</Text>
               </View>
               <Feather name="chevron-right" size={20} color="#a78bfa" />
             </TouchableOpacity>
@@ -1865,7 +1874,7 @@ const MediaPost = memo(function MediaPost({
   // Same Watch Together handlers as the video page
   const handleAiMatchMe = useCallback(() => {
     setCowatchModalVisible(false);
-    navigation.navigate('Messages', { screen: 'Cowatch', params: { conversationId: '', otherName: '', otherPhoto: '', isAiMatch: 'true' } });
+    navigation.navigate('Messages', { screen: 'WatchBuddies' });   // ✅ CHANGED (see above)
   }, [navigation]);
   const handleWatchWithFriends = useCallback(() => {
     setCowatchModalVisible(false);
@@ -2108,7 +2117,7 @@ const MediaPost = memo(function MediaPost({
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={cowatchStyles.optionTitle}>AI Match Me</Text>
-                <Text style={cowatchStyles.optionSubtitle}>Let AI find someone with similar vibes to watch with.</Text>
+                <Text style={cowatchStyles.optionSubtitle}>See who is online with your taste, matched by what you watch and like. Invite them.</Text>
               </View>
               <Feather name="chevron-right" size={20} color="#a78bfa" />
             </TouchableOpacity>
