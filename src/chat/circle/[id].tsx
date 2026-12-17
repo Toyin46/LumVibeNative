@@ -27,6 +27,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAudioRecorder, AudioModule, RecordingPresets } from 'expo-audio';
 import * as ImagePicker from 'expo-image-picker';
 import ContextStoryBar from '../components/ContextStoryBar';
+import CircleHub from './CircleHub';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { Ionicons } from '@expo/vector-icons';
 import { supabase } from '../../config/supabase';
@@ -459,6 +460,7 @@ export default function CircleScreen() {
         )}
       </View>
 
+      <CircleHub circleId={id} />
       <ContextStoryBar contextType="circle" contextId={id} currentUserId={user?.id} />
 
       {circle?.description ? (

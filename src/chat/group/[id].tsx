@@ -80,20 +80,18 @@ function formatTime(d: string) {
 
 // FIX: same wrong-cloud-name issue as circle/[id].tsx — hardcoding the
 // proven-working values instead of an env var that may not be loading.
-const CLOUD_NAME    = process.env.EXPO_PUBLIC_CLOUDINARY_CLOUD_NAME    || 'dvllxm0wg';
-const UPLOAD_PRESET = process.env.EXPO_PUBLIC_CLOUDINARY_UPLOAD_PRESET || 'Kinsta_unsigned';
 
-async function uploadImage(uri: string): Promise<string | null> {
-  try {
-    const formData = new FormData();
-    formData.append('file', { uri, type: 'image/jpeg', name: `img_${Date.now()}.jpg` } as any);
-    formData.append('upload_preset', UPLOAD_PRESET);
-    formData.append('folder', 'kinsta_chat/images');
-    const res = await fetch(`https://api.cloudinary.com/v1_1/${CLOUD_NAME}/image/upload`, { method: 'POST', body: formData });
-    if (!res.ok) return null;
-    const data = await res.json();
-    return data.secure_url || null;
-  } catch { return null; }
+import * as ImageManipulator from 'expo-image-manipulator';
+import { createAudioPlayer } from 'expo-audio';
+import { useVideoPlayer, VideoView } from 'expo-video';
+import StatusAvatar from '../../components/StatusAvatar';
+import { ChatWallpaper, uploadToCloudinary, videoPosterUrl, lowDataImageUrl, GIFT_PACKAGES, VOICE_PRESET } from './shared';
+
+import { LimitedButton, LimitedBubble } from './LimitedMedia';
+
+function Player({ uri }: { uri: string }) {
+  const player = useVideoPlayer(uri, p => { p.play(); });
+  return <VideoView player={player} style={{ width: '100%', height: '80%' }} contentFit="contain" />;
 }
 
 export default function GroupChatScreen() {
@@ -113,7 +111,7 @@ export default function GroupChatScreen() {
   const { user } = useAuthStore();
   const flatRef = useRef<FlatList>(null);
   const channelRef = useRef<RealtimeChannel | null>(null);
-  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const audioRecorder = useAudioRecorder(VOICE_PRESET);
   const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const [group,       setGroup]       = useState<GroupInfo | null>(null);
@@ -125,6 +123,59 @@ export default function GroupChatScreen() {
   const [recDur,      setRecDur]      = useState(0);
   const [selectedMsg, setSelectedMsg] = useState<GroupMessage | null>(null);
   const [showReact,   setShowReact]   = useState(false);
+
+  const [lowData, setLowData] = useState(false);
+  const [viewer, setViewer] = useState<GroupMessage | null>(null);
+  const [playingId, setPlayingId] = useState<string | null>(null);
+  const soundRef = useRef<any>(null);
+  const [giftOpen, setGiftOpen] = useState(false);
+  const [giftTo, setGiftTo] = useState<{ id: string; name: string } | null>(null);
+  const [members, setMembers] = useState<{ id: string; name: string }[]>([]);
+  const giftBusy = useRef(false);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    supabase.from('users').select('low_data_mode').eq('id', user.id).single()
+      .then(({ data }) => setLowData(!!data?.low_data_mode));
+    return () => { soundRef.current?.remove(); };
+  }, [user?.id]);
+
+  // picks up a new group picture after returning from Group Info
+  useEffect(() => navigation.addListener('focus', () => { loadGroup(); }), [navigation, id]);
+
+  const toggleLowData = async () => {
+    const next = !lowData; setLowData(next);
+    const { error } = await supabase.from('users').update({ low_data_mode: next }).eq('id', user!.id);
+    if (error) setLowData(!next);
+  };
+
+  const playVoice = async (m: GroupMessage) => {
+    soundRef.current?.remove(); soundRef.current = null;
+    if (playingId === m.id) { setPlayingId(null); return; }
+    await AudioModule.setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
+    const p = createAudioPlayer({ uri: m.media_url! });
+    p.addListener('playbackStatusUpdate', (st: any) => { if (st.didJustFinish) setPlayingId(null); });
+    p.play(); soundRef.current = p; setPlayingId(m.id);
+  };
+
+  const openGifts = async () => {
+    const { data: rows } = await supabase.from('group_members').select('user_id').eq('group_id', id);
+    const ids = (rows || []).map(r => r.user_id).filter(u => u !== user?.id);
+    const { data } = await supabase.from('users').select('id, display_name, username').in('id', ids);
+    setMembers((data || []).map(u => ({ id: u.id, name: u.display_name || u.username })));
+    setGiftTo(null); setGiftOpen(true);
+  };
+
+  const sendGift = async (g: { name: string; icon: string; coins: number }) => {
+    if (!giftTo || giftBusy.current) return;
+    giftBusy.current = true;
+    const { data, error } = await supabase.rpc('send_group_gift', {
+      p_group_id: id, p_to_user: giftTo.id, p_amount: g.coins, p_label: g.name, p_icon: g.icon,
+    });
+    giftBusy.current = false;
+    if (error || !data?.success) { Alert.alert('Could not send gift', data?.error || error?.message || 'Try again.'); return; }
+    setGiftOpen(false);
+  };
 
   useEffect(() => {
     if (!id || id === 'new-group' || id === 'undefined') {
@@ -187,7 +238,7 @@ export default function GroupChatScreen() {
         async (payload) => {
           const { data: sender } = await supabase.from('users')
             .select('id, display_name, username, photo_url').eq('id', payload.new.sender_id).single();
-          setMessages(prev => [...prev, { ...payload.new as any, sender, reactions: [] }]);
+          setMessages(prev => prev.some(m => m.id === payload.new.id) ? prev : [...prev, { ...payload.new as any, sender, reactions: [] }]);
           setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 100);
         })
       .subscribe();
@@ -216,39 +267,33 @@ export default function GroupChatScreen() {
     finally { setSending(false); }
   };
 
-  const sendImage = async () => {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) { Alert.alert('Permission needed', 'Allow gallery access.'); return; }
-    const result = await ImagePicker.launchImageLibraryAsync({ quality: 0.8 });
-    if (result.canceled || !result.assets[0] || !user?.id) return;
-
-    // NEW: same instant local preview as circle/[id].tsx — shows the picked
-    // image immediately while it uploads, instead of a blank wait. Removed
-    // once the real row lands via the realtime subscription, or on failure.
-    const tempId = `temp-${Date.now()}`;
-    const localUri = result.assets[0].uri;
-    setMessages(prev => [...prev, {
-      id: tempId, group_id: id!, sender_id: user.id, message_type: 'image',
-      media_url: localUri, created_at: new Date().toISOString(), is_deleted: false, _uploading: true,
-    } as any]);
-
+  const sendMedia = async (from: 'camera' | 'gallery') => {
+    const perm = from === 'camera'
+      ? await ImagePicker.requestCameraPermissionsAsync()
+      : await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) { Alert.alert('Permission needed', `Allow ${from} access.`); return; }
+    const options = { mediaTypes: ImagePicker.MediaTypeOptions.All, videoMaxDuration: 60, quality: lowData ? 0.4 : 0.8 };
+    const result = from === 'camera'
+      ? await ImagePicker.launchCameraAsync(options)
+      : await ImagePicker.launchImageLibraryAsync(options);
+    const asset = result.canceled ? null : result.assets[0];
+    if (!asset || !user?.id) return;
+    const type = asset.type === 'video' ? 'video' : 'image';
     setSending(true);
     try {
-      const url = await uploadImage(result.assets[0].uri);
-      if (!url) {
-        setMessages(prev => prev.filter(m => m.id !== tempId));
-        Alert.alert('Upload failed', 'Try again.');
-        return;
+      let uri = asset.uri;
+      if (type === 'image') {
+        uri = (await ImageManipulator.manipulateAsync(uri,
+          (asset.width || 0) > (lowData ? 900 : 1600) ? [{ resize: { width: lowData ? 900 : 1600 } }] : [],
+          { compress: lowData ? 0.5 : 0.8, format: ImageManipulator.SaveFormat.JPEG })).uri;
       }
+      const url = await uploadToCloudinary(uri, type);
+      if (!url) throw new Error('Upload failed. Try again.');
       const { error } = await supabase.from('group_messages').insert({
-        group_id: id, sender_id: user.id, message_type: 'image', media_url: url,
+        group_id: id, sender_id: user.id, message_type: type, media_url: url,
       });
       if (error) throw error;
-      setMessages(prev => prev.filter(m => m.id !== tempId));
-    } catch (e: any) {
-      setMessages(prev => prev.filter(m => m.id !== tempId));
-      Alert.alert('Error', e?.message || 'Failed to send image.');
-    }
+    } catch (e: any) { Alert.alert('Error', e?.message || 'Could not send.'); }
     finally { setSending(false); }
   };
 
@@ -297,7 +342,7 @@ export default function GroupChatScreen() {
     finally { isStartingRef.current = false; }
   };
 
-  const stopRecording = async () => {
+  const stopRecording = async (discard = false) => {
     stopRequestedRef.current = true;
     if (isStartingRef.current) return; // nothing recording yet — startRecording will bail itself out
     if (recordTimerRef.current) clearInterval(recordTimerRef.current);
@@ -306,18 +351,13 @@ export default function GroupChatScreen() {
       await audioRecorder.stop();
       const uri = audioRecorder.uri;
       setIsRecording(false);
-      if (uri && recDur > 0) {
+      if (!discard && uri && recDur > 0) {
         setSending(true);
-        const formData = new FormData();
-        formData.append('file', { uri, type: 'audio/m4a', name: `voice_${Date.now()}.m4a` } as any);
-        formData.append('upload_preset', UPLOAD_PRESET);
-        formData.append('folder', 'kinsta_chat/voices');
-        const res = await fetch(`https://api.cloudinary.com/v1_1/${CLOUD_NAME}/video/upload`, { method: 'POST', body: formData });
-        if (res.ok) {
-          const data = await res.json();
+        const url = await uploadToCloudinary(uri, 'voice');
+        if (url) {
           const { error } = await supabase.from('group_messages').insert({
             group_id: id, sender_id: user.id, message_type: 'voice',
-            media_url: data.secure_url, media_duration: recDur,
+            media_url: url, media_duration: recDur,
           });
           if (error) Alert.alert('Error', error.message);
         } else {
@@ -348,6 +388,12 @@ export default function GroupChatScreen() {
   const renderMessage = ({ item }: { item: GroupMessage }) => {
     const isMe = item.sender_id === user?.id;
     const av = getAvColor(item.sender_id);
+    if ((item as any).secret_id) return (
+      <View>
+        {!isMe && <Text style={ms.senderName}>{item.sender?.display_name || 'Member'}</Text>}
+        <LimitedBubble message={item} isMe={isMe} />
+      </View>
+    );
     const reactionGroups = (item.reactions || []).reduce((acc: any, r: any) => {
       acc[r.emoji] = (acc[r.emoji] || 0) + 1; return acc;
     }, {});
@@ -356,13 +402,7 @@ export default function GroupChatScreen() {
       <View style={[ms.row, isMe && ms.rowMe]}>
         {!isMe && (
           <View style={ms.av}>
-            {item.sender?.photo_url
-              ? <Image source={{ uri: item.sender.photo_url }} style={ms.avImg} />
-              : <View style={[ms.avImg, { backgroundColor: av.bg, alignItems: 'center', justifyContent: 'center' }]}>
-                  <Text style={{ color: av.text, fontSize: 10, fontWeight: '700' }}>
-                    {(item.sender?.display_name || 'U')[0].toUpperCase()}
-                  </Text>
-                </View>}
+            <StatusAvatar userId={item.sender_id} avatarUrl={item.sender?.photo_url || ''} name={item.sender?.display_name || 'U'} size={28} />
           </View>
         )}
         <View style={[ms.col, isMe && ms.colMe]}>
@@ -372,26 +412,26 @@ export default function GroupChatScreen() {
             onLongPress={() => { setSelectedMsg(item); setShowReact(true); }}
             activeOpacity={0.85}
           >
-            {item.message_type === 'image' && item.media_url
-              ? (
-                <View>
-                  <Image source={{ uri: item.media_url }} style={ms.msgImg} resizeMode="cover" />
-                  {(item as any)._uploading && (
-                    <View style={ms.uploadingOverlay}>
-                      <ActivityIndicator color="#fff" size="small" />
-                    </View>
-                  )}
-                </View>
-              )
-              : item.message_type === 'voice'
-              ? <View style={ms.voiceRow}>
-                  <Ionicons name="mic-outline" size={16} color={isMe ? '#000' : C.green} />
-                  <View style={ms.voiceBar} />
-                  <Text style={[ms.voiceDur, isMe && { color: '#000' }]}>
-                    {item.media_duration ? `${Math.floor(item.media_duration / 60)}:${(item.media_duration % 60).toString().padStart(2,'0')}` : '0:00'}
-                  </Text>
-                </View>
-              : <Text style={[ms.bubbleText, isMe && { color: '#000', fontWeight: '500' }]}>{item.content}</Text>}
+            {(item.message_type === 'image' || item.message_type === 'video') && item.media_url ? (
+              <TouchableOpacity onPress={() => setViewer(item)} onLongPress={() => { setSelectedMsg(item); setShowReact(true); }}>
+                <Image style={ms.msgImg} resizeMode="cover" source={{ uri: item.message_type === 'video'
+                  ? videoPosterUrl(item.media_url) : lowData ? lowDataImageUrl(item.media_url) : item.media_url }} />
+                {item.message_type === 'video' && (
+                  <Ionicons name="play-circle" size={44} color="#fff" style={{ position: 'absolute', alignSelf: 'center', top: '38%' }} />
+                )}
+              </TouchableOpacity>
+            ) : item.message_type === 'voice' ? (
+              <TouchableOpacity style={ms.voiceRow} onPress={() => playVoice(item)}>
+                <Ionicons name={playingId === item.id ? 'pause' : 'play'} size={18} color={isMe ? '#000' : C.green} />
+                <View style={ms.voiceBar} />
+                <Text style={[ms.voiceDur, isMe && { color: '#000' }]}>
+                  {`${Math.floor((item.media_duration || 0) / 60)}:${((item.media_duration || 0) % 60).toString().padStart(2, '0')}`}
+                </Text>
+              </TouchableOpacity>
+            ) : item.message_type === 'gift' ? (() => {
+              let g: any = {}; try { g = JSON.parse(item.content || '{}'); } catch {}
+              return <Text style={[ms.bubbleText, isMe && { color: '#000' }]}>{g.emoji || '🎁'} {g.name || 'Gift'} · {g.coins} coins → {g.to_name}</Text>;
+            })() : <Text style={[ms.bubbleText, isMe && { color: '#000', fontWeight: '500' }]}>{item.content}</Text>}
           </TouchableOpacity>
           {Object.keys(reactionGroups).length > 0 && (
             <View style={[ms.reactRow, isMe && ms.reactRowMe]}>
@@ -426,12 +466,17 @@ export default function GroupChatScreen() {
           <Ionicons name="chevron-back" size={22} color={C.white} />
         </TouchableOpacity>
         <View style={s.groupAv}>
-          <Ionicons name="people-outline" size={20} color={C.green} />
+          {(group as any)?.avatar_url
+            ? <Image source={{ uri: lowDataImageUrl((group as any).avatar_url) }} style={{ width: '100%', height: '100%', borderRadius: 99 }} />
+            : <Ionicons name="people-outline" size={20} color={C.green} />}
         </View>
         <View style={{ flex: 1, marginLeft: 10 }}>
           <Text style={s.groupName} numberOfLines={1}>{group?.name || 'Group'}</Text>
           <Text style={s.memberCount}>{group?.member_count || 0} members</Text>
         </View>
+        <TouchableOpacity style={s.infoBtn} onPress={toggleLowData}>
+          <Ionicons name="cellular-outline" size={20} color={lowData ? C.green : C.muted} />
+        </TouchableOpacity>
         <TouchableOpacity style={s.infoBtn}
           onPress={() => navigation.navigate('GroupInfo', { id: id! })}>
           <Ionicons name="information-circle-outline" size={22} color={C.muted} />
@@ -439,6 +484,8 @@ export default function GroupChatScreen() {
       </View>
 
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <View style={{ flex: 1 }}>
+        <ChatWallpaper />
         <FlatList
           ref={flatRef}
           data={messages}
@@ -455,26 +502,27 @@ export default function GroupChatScreen() {
           }
         />
 
+        </View>
+
         <View style={s.attachRow}>
-          <TouchableOpacity style={s.attachBtn} onPress={sendImage}>
-            <Ionicons name="image-outline" size={20} color={C.muted} />
-          </TouchableOpacity>
+          <LimitedButton scope="group" targetId={id!} />
+          {([['camera-outline', () => sendMedia('camera')], ['image-outline', () => sendMedia('gallery')], ['gift-outline', openGifts]] as const).map(([icon, press]) => (
+            <TouchableOpacity key={icon} style={s.attachBtn} onPress={press} disabled={sending}>
+              <Ionicons name={icon} size={20} color={icon === 'gift-outline' ? '#ffd700' : C.muted} />
+            </TouchableOpacity>
+          ))}
         </View>
 
         <View style={s.inputBar}>
           <TouchableOpacity
             style={[s.micBtn, isRecording && { borderColor: C.red }]}
-            onPressIn={startRecording} onPressOut={stopRecording}
+            onPress={() => isRecording ? stopRecording(true) : startRecording()}
           >
-            {isRecording
-              ? <Text style={{ color: C.red, fontSize: 9, fontWeight: '700' }}>
-                  {`${Math.floor(recDur/60)}:${(recDur%60).toString().padStart(2,'0')}`}
-                </Text>
-              : <Ionicons name="mic-outline" size={18} color={C.muted} />}
+            <Ionicons name={isRecording ? 'trash-outline' : 'mic-outline'} size={18} color={isRecording ? C.red : C.muted} />
           </TouchableOpacity>
           <View style={[s.inputWrap, isRecording && { borderColor: C.red }]}>
             {isRecording
-              ? <Text style={s.recordText}>🔴 Recording…</Text>
+              ? <Text style={s.recordText}>🔴 {Math.floor(recDur / 60)}:{(recDur % 60).toString().padStart(2, '0')} · tap ✓ to send</Text>
               : <TextInput
                   style={s.input}
                   placeholder="Message group…"
@@ -486,12 +534,12 @@ export default function GroupChatScreen() {
                 />}
           </View>
           <TouchableOpacity
-            style={[s.sendBtn, (!inputText.trim() || sending) && { opacity: 0.4 }]}
-            onPress={sendText} disabled={!inputText.trim() || sending}
+            style={[s.sendBtn, !isRecording && (!inputText.trim() || sending) && { opacity: 0.4 }]}
+            onPress={() => isRecording ? stopRecording() : sendText()} disabled={!isRecording && (!inputText.trim() || sending)}
           >
             {sending
               ? <ActivityIndicator size="small" color="#000" />
-              : <Ionicons name="send" size={16} color="#000" />}
+              : <Ionicons name={isRecording ? 'checkmark' : 'send'} size={16} color="#000" />}
           </TouchableOpacity>
         </View>
       </KeyboardAvoidingView>
@@ -512,6 +560,43 @@ export default function GroupChatScreen() {
             </TouchableOpacity>
           )}
         </TouchableOpacity>
+      </Modal>
+
+      <Modal visible={!!viewer} onRequestClose={() => setViewer(null)}>
+        <View style={{ flex: 1, backgroundColor: '#000', justifyContent: 'center' }}>
+          {viewer?.message_type === 'video'
+            ? <Player uri={viewer.media_url!} />
+            : <Image source={{ uri: viewer?.media_url }} style={{ width: '100%', height: '80%' }} resizeMode="contain" />}
+          <TouchableOpacity onPress={() => setViewer(null)} style={{ position: 'absolute', top: 48, right: 20 }}>
+            <Ionicons name="close" size={30} color="#fff" />
+          </TouchableOpacity>
+        </View>
+      </Modal>
+
+      <Modal visible={giftOpen} transparent animationType="slide" onRequestClose={() => setGiftOpen(false)}>
+        <View style={{ flex: 1, justifyContent: 'flex-end' }}>
+          <View style={{ backgroundColor: '#111', padding: 18, maxHeight: '60%', borderTopLeftRadius: 20, borderTopRightRadius: 20 }}>
+            <Text style={{ color: '#fff', fontWeight: '700', marginBottom: 10 }}>
+              {giftTo ? `Gift for ${giftTo.name}` : 'Who is the gift for?'}
+            </Text>
+            <FlatList
+              key={giftTo ? 'gifts' : 'members'}
+              numColumns={giftTo ? 4 : 1}
+              data={(giftTo ? GIFT_PACKAGES : members) as any[]}
+              keyExtractor={x => x.id}
+              renderItem={({ item }) => (
+                <TouchableOpacity style={{ flex: 1, padding: 10, alignItems: giftTo ? 'center' : 'flex-start' }}
+                  onPress={() => giftTo ? sendGift(item) : setGiftTo(item)}>
+                  <Text style={{ color: '#fff', fontSize: giftTo ? 26 : 16 }}>{giftTo ? item.icon : item.name}</Text>
+                  {giftTo && <Text style={{ color: '#ffd700', fontSize: 11 }}>{item.coins}</Text>}
+                </TouchableOpacity>
+              )}
+            />
+            <TouchableOpacity onPress={() => setGiftOpen(false)} style={{ padding: 12, alignItems: 'center' }}>
+              <Text style={{ color: '#888' }}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
       </Modal>
     </SafeAreaView>
   );

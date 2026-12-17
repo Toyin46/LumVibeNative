@@ -30,6 +30,10 @@ interface Member {
   username: string; display_name: string; photo_url: string | null;
 }
 
+import * as ImagePicker from 'expo-image-picker';
+import StatusAvatar from '../../components/StatusAvatar';
+import { uploadToCloudinary, lowDataImageUrl } from './shared';
+
 export default function GroupInfoScreen() {
   const navigation = useNavigation<NavProp>();
   const route = useRoute() as any;
@@ -41,9 +45,26 @@ export default function GroupInfoScreen() {
   const [loading, setLoading] = useState(true);
   const [leaving, setLeaving] = useState(false);
 
+  const [avatar, setAvatar] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const isAdmin = members.some(m => m.user_id === user?.id && m.role === 'admin');
+
+  const changePhoto = async () => {
+    const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Images, allowsEditing: true, aspect: [1, 1], quality: 0.4 });
+    if (r.canceled) return;
+    setUploading(true);
+    const url = await uploadToCloudinary(r.assets[0].uri, 'image');
+    const { error } = url
+      ? await supabase.rpc('set_group_avatar', { p_group_id: id, p_url: url })
+      : { error: { message: 'Upload failed.' } };
+    setUploading(false);
+    if (error) Alert.alert('Could not change picture', error.message); else setAvatar(url!);
+  };
+
   const load = useCallback(async () => {
     try {
-      const { data: group } = await supabase.from('groups').select('name').eq('id', id).single();
+      const { data: group } = await supabase.from('groups').select('name, avatar_url').eq('id', id).single();
+      setAvatar(group?.avatar_url || '');
       setGroupName(group?.name || 'Group');
 
       const { data: memberRows } = await supabase
@@ -136,9 +157,12 @@ export default function GroupInfoScreen() {
       </View>
 
       <View style={s.groupHeader}>
-        <View style={s.groupIcon}>
-          <Ionicons name="people" size={32} color={C.green} />
-        </View>
+        <TouchableOpacity style={s.groupIcon} onPress={changePhoto} disabled={!isAdmin || uploading}>
+          {uploading ? <ActivityIndicator color={C.green} />
+            : avatar ? <Image source={{ uri: lowDataImageUrl(avatar) }} style={{ width: '100%', height: '100%', borderRadius: 99 }} />
+            : <Ionicons name="people" size={32} color={C.green} />}
+        </TouchableOpacity>
+        {isAdmin && <Text style={s.memberCount}>Tap the picture to change it</Text>}
         <Text style={s.groupName}>{groupName}</Text>
         <Text style={s.memberCount}>{members.length} member{members.length !== 1 ? 's' : ''}</Text>
       </View>
@@ -151,13 +175,7 @@ export default function GroupInfoScreen() {
         keyExtractor={(m) => m.user_id}
         renderItem={({ item }) => (
           <TouchableOpacity style={s.memberRow} onPress={() => openMember(item)} activeOpacity={0.7}>
-            {item.photo_url
-              ? <Image source={{ uri: item.photo_url }} style={s.avatar} />
-              : (
-                <View style={[s.avatar, s.avatarPlaceholder]}>
-                  <Text style={s.avatarLetter}>{item.display_name[0]?.toUpperCase()}</Text>
-                </View>
-              )}
+            <StatusAvatar userId={item.user_id} avatarUrl={item.photo_url || ''} name={item.display_name} size={44} />
             <View style={{ flex: 1 }}>
               <Text style={s.memberName}>
                 {item.display_name}{item.user_id === user?.id ? ' (You)' : ''}
