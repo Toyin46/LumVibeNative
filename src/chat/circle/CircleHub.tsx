@@ -5,6 +5,7 @@ import * as ImagePicker from 'expo-image-picker';
 import { useAudioRecorder, AudioModule, createAudioPlayer } from 'expo-audio';
 import { supabase } from '../../config/supabase';
 import { uploadToCloudinary, VOICE_PRESET } from '../group/shared';
+import CircleMore from './CircleMore';
 import { LimitedButton, LimitedBubble } from '../group/LimitedMedia';
 
 const white = { color: '#fff', fontSize: 15 } as const;
@@ -78,7 +79,7 @@ export default function CircleHub({ circleId }: { circleId: string }) {
   return (
     <>
       <TouchableOpacity onPress={() => { setOpen(true); load(); }} style={{ padding: 10, alignItems: 'center' }}>
-        <Text style={green}>✨ Unlock · Ask · Secret posts</Text>
+        <Text style={green}>✨ Circle extras</Text>
       </TouchableOpacity>
       <Modal visible={open} animationType="slide" onRequestClose={close}>
         <ScrollView style={{ backgroundColor: '#000' }} contentContainerStyle={{ padding: 16, paddingTop: 50, gap: 12 }}>
@@ -124,6 +125,7 @@ export default function CircleHub({ circleId }: { circleId: string }) {
                   : <Text style={{ color: '#888' }}>Waiting for an answer</Text>}
             </View>
           ))}
+          <CircleMore circleId={circleId} owner={owner} />
         </ScrollView>
       </Modal>
     </>

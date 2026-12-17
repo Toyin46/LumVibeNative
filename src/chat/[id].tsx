@@ -26,15 +26,15 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAudioRecorder, AudioModule, RecordingPresets } from 'expo-audio';
 import * as ImagePicker from 'expo-image-picker';
-import ContextStoryBar from '../components/ContextStoryBar';
-import CircleHub from './CircleHub';
+import ContextStoryBar from './components/ContextStoryBar';
+import CircleHub from './circle/CircleHub';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { Ionicons } from '@expo/vector-icons';
-import { supabase } from '../../config/supabase';
-import { useAuthStore } from '../../store/authStore';
+import { supabase } from '@/config/supabase'; 
+import { useAuthStore } from '@/store/authStore'; 
 import { useNavigation, useRoute, RouteProp } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import type { ChatStackParamList } from '../../navigation/ChatStackTypes';
+import type { ChatStackParamList } from '@/navigation/ChatStackTypes';
 
 type CircleRouteProp = RouteProp<ChatStackParamList, 'Circle'>;
 type NavProp = NativeStackNavigationProp<ChatStackParamList>;
