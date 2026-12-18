@@ -93,7 +93,7 @@ export default function App() {
   // ✅ NEW: handles Answer/tap on the notifee full-screen call banner.
   useNotifeeCallNavigation(navigationRef);
   useAuthDeepLink();
-  useChatInviteLink(navigationRef);
+  useChatInviteLink(navigationRef as any);
   usePresenceHeartbeat();
 
   // ✅ NEW: the actual global, any-screen ring — see globalIncomingSignal.tsx.
@@ -151,7 +151,7 @@ export default function App() {
               above-everything overlay natively. */}
           <GlobalIncomingBanner />
           {/* ✅ NEW: Co-Watch invites that were sent to you (even while you were offline) */}
-          <CowatchInviteHost navigationRef={navigationRef} />
+          <CowatchInviteHost navigationRef={navigationRef as any} />
         </LanguageProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
