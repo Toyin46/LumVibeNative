@@ -419,7 +419,9 @@ export default function CircleScreen() {
           <Ionicons name="chevron-back" size={22} color={C.white} />
         </TouchableOpacity>
         <View style={s.circleAv}>
-          <Ionicons name="radio-outline" size={20} color={C.green} />
+          {(circle as any)?.avatar_url || (circle as any)?.photo_url
+            ? <Image source={{ uri: (circle as any).avatar_url || (circle as any).photo_url }} style={{ width: '100%', height: '100%', borderRadius: 99 }} />
+            : <Ionicons name="radio-outline" size={20} color={C.green} />}
         </View>
         <View style={{ flex: 1, marginLeft: 10 }}>
           <Text style={s.circleName} numberOfLines={1}>{circle?.name || 'Circle'}</Text>

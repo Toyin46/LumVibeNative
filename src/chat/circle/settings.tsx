@@ -16,6 +16,8 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { ChatStackParamList } from '../../navigation/ChatStackTypes';
 import { supabase } from '../../config/supabase';
 import { useAuthStore } from '../../store/authStore';
+import * as ImagePicker from 'expo-image-picker';
+import { uploadToCloudinary } from '../group/shared';
 
 type NavProp = NativeStackNavigationProp<ChatStackParamList>;
 
@@ -37,11 +39,25 @@ export default function CircleSettingsScreen() {
   const [subscribers, setSubscribers] = useState<Subscriber[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [circlePhoto, setCirclePhoto] = useState('');
+
+  const changePhoto = async () => {
+    const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Images, allowsEditing: true, aspect: [1, 1], quality: 0.4 });
+    if (r.canceled) return;
+    setBusy(true);
+    const url = await uploadToCloudinary(r.assets[0].uri, 'image');
+    const { error } = url
+      ? await supabase.from('circles').update({ avatar_url: url, photo_url: url }).eq('id', id)
+      : { error: { message: 'Upload failed.' } };
+    setBusy(false);
+    if (error) Alert.alert('Could not change picture', error.message); else setCirclePhoto(url!);
+  };
 
   const load = useCallback(async () => {
     try {
-      const { data: circle } = await supabase.from('circles').select('name').eq('id', id).single();
+      const { data: circle } = await supabase.from('circles').select('name, avatar_url').eq('id', id).single();
       setCircleName(circle?.name || 'Circle');
+      setCirclePhoto(circle?.avatar_url || '');
 
       const { data: subRows } = await supabase.from('circle_subscribers').select('user_id').eq('circle_id', id);
       if (!subRows || subRows.length === 0) { setSubscribers([]); return; }
@@ -100,12 +116,10 @@ export default function CircleSettingsScreen() {
           text: 'Delete', style: 'destructive', onPress: async () => {
             setBusy(true);
             try {
-              // Children first — circle_posts/circle_subscribers likely
-              // don't cascade automatically, safer to clear explicitly.
-              await supabase.from('circle_posts').delete().eq('circle_id', id);
-              await supabase.from('circle_subscribers').delete().eq('circle_id', id);
-              const { error } = await supabase.from('circles').delete().eq('id', id);
+              // The database removes posts, subscribers and everything else with the circle.
+              const { data, error } = await supabase.from('circles').delete().eq('id', id).select('id');
               if (error) throw error;
+              if (!data || data.length === 0) throw new Error('Only the owner can delete this circle.');
               navigation.navigate('MessagesHome' as never);
             } catch (e: any) {
               setBusy(false);
@@ -139,6 +153,13 @@ export default function CircleSettingsScreen() {
       </View>
 
       <View style={s.circleHeader}>
+        <TouchableOpacity onPress={changePhoto} disabled={busy} style={{ alignSelf: 'center', marginBottom: 8 }}>
+          {circlePhoto
+            ? <Image source={{ uri: circlePhoto }} style={{ width: 84, height: 84, borderRadius: 42 }} />
+            : <View style={{ width: 84, height: 84, borderRadius: 42, backgroundColor: C.card, alignItems: 'center', justifyContent: 'center' }}>
+                <Ionicons name="camera-outline" size={28} color={C.green} />
+              </View>}
+        </TouchableOpacity>
         <Text style={s.circleName}>{circleName}</Text>
         <Text style={s.subCount}>{subscribers.length} subscriber{subscribers.length !== 1 ? 's' : ''}</Text>
       </View>
