@@ -4556,7 +4556,7 @@ export default function CreateScreen() {
   const overlayLayerRef  = useRef<View>(null);
   const overlayLayoutRef = useRef({ w: 0, h: 0 });
   const [vidAspect, setVidAspect] = useState<number | null>(null);                                 // shape of the video
-  const [caption, setCaption]           = useState('');
+  const [caption, setCaption]           = useState<string>(route.params?.prefillCaption || '');
   const [isPosting, setIsPosting]       = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadStage, setUploadStage]   = useState('');

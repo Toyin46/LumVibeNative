@@ -33,6 +33,7 @@ import { supabase } from '../config/supabase';
 import BoostSheet, { fetchBoosts, markBoostSeen } from '../boost/BoostSheet';   // 🚀 Boost post
 import { notifyPostLike, notifyNewFollower, notifyPostComment } from '../utils/notificationHelpers';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
+import WelcomeQuest from '../components/WelcomeQuest';
 //import { BannerAd, BannerAdSize, TestIds } from 'react-native-google-mobile-ads';
 import { useTranslation } from '../locales/LanguageContext';
 import AdSlot from '../components/AdSlot';  // ✅ NEW: real AdMob native ad in the feed
@@ -3153,6 +3154,7 @@ export default function VideosScreen() {
       />
 
       <ChallengeBanner top={HEADER_HEIGHT + 56} />
+      <WelcomeQuest top={HEADER_HEIGHT + 104} />
 
       {/* ✅ NEW: LUMVIBE header + Vibe/Following tabs — fixed on top, safe-area aware for any device */}
       <View style={[styles.topHeaderWrap, { height: HEADER_HEIGHT }]} pointerEvents="box-none">
@@ -3293,6 +3295,15 @@ export default function VideosScreen() {
               />}
           <View style={styles.commentInputContainer}>
             {replyingTo && (<View style={styles.replyingToBar}><Text style={styles.replyingToBarText}>Replying to @{replyingTo.username}</Text><TouchableOpacity onPress={handleCancelReply}><Feather name="x" size={20} color="#00ff88" /></TouchableOpacity></View>)}
+            {!commentText.trim() && !replyingTo && (
+              <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 12, paddingBottom: 6 }}>
+                {['🔥 Fire vibe', '😂 Too real', "🤝 Let's connect"].map(c => (
+                  <TouchableOpacity key={c} onPress={() => setCommentText(c)} style={{ borderColor: '#00ff88', borderWidth: 1, borderRadius: 14, paddingHorizontal: 10, paddingVertical: 4 }}>
+                    <Text style={{ color: '#00ff88', fontSize: 12 }}>{c}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
             <View style={styles.commentInputRow}>
               {userProfile?.avatar_url ? <Image source={{ uri: userProfile.avatar_url }} style={styles.commentInputAvatar} /> : <View style={[styles.commentInputAvatar, styles.avatarPlaceholder]}><Feather name="user" size={16} color="#00ff88" /></View>}
               <TextInput style={styles.commentInput} value={commentText} onChangeText={setCommentText} placeholder={replyingTo ? `${t.comments.replyPlaceholder} @${replyingTo.username}...` : t.comments.placeholder} placeholderTextColor="#666" multiline maxLength={500} />
