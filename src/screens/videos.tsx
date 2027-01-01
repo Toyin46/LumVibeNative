@@ -83,6 +83,19 @@ function cdnVideoUrl(url: string | null | undefined): string {
   return url;
 }
 
+// ── Warm-up ─────────────────────────────────────────────────────────────
+// Asks for just the first 2 KB of the videos coming up. Cloudinary builds the smaller (data-saver) version the first
+// time anyone asks for it, and that first request is the slow one. Doing it early means the video is ready when reached.
+const WARMED = new Set<string>();
+function warmVideo(url: string) {
+  if (!url || WARMED.has(url) || !/^https?:/.test(url)) return;
+  if (WARMED.size > 300) WARMED.clear();
+  WARMED.add(url);
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = setTimeout(() => ctl?.abort(), 20000);
+  fetch(url, { headers: { Range: 'bytes=0-2047' }, signal: ctl?.signal as any }).catch(() => {}).finally(() => clearTimeout(timer));
+}
+
 // ── Video disk cache ────────────────────────────────────────────────────
 // ✅ NEW: once a video has actually finished loading over the network, it
 // gets saved to disk so re-opening it later — even fully offline — plays
@@ -929,8 +942,9 @@ const soundStyles = StyleSheet.create({
 
 const VideoPost = memo(function VideoPost({
   item, activePostId, onLike, onComment, onGift, onFollow, onUserPress, onShare, onSaveMedia, onDelete, onReport, user, onView, followStatusMap,
-  vibeRoomMap, topOffset, isOffline, onRepost, onUseSound,
+  vibeRoomMap, topOffset, isOffline, onRepost, onUseSound, preload = false, preloadDelay = 0, keepPrev = false,
 }: {
+  preload?: boolean; preloadDelay?: number; keepPrev?: boolean;
   item: Post; activePostId: string | null; onLike: (post: Post) => void; onComment: (post: Post) => void;
   onGift: (post: Post) => void; onFollow: (userId: string, isFollowing: boolean) => Promise<void>;
   onUserPress: (userId: string) => void; onShare: (post: Post) => void; onSaveMedia: (post: Post) => void;
@@ -948,6 +962,7 @@ const VideoPost = memo(function VideoPost({
   const [positionMs,       setPositionMs]       = useState(0);
   const [durationMs,       setDurationMs]       = useState(0);
   const [shouldLoad,       setShouldLoad]       = useState(false);
+  const [preloadVideo,     setPreloadVideo]     = useState(false);   // buffering quietly while waiting its turn
   const [showEndScreen,    setShowEndScreen]    = useState(false);
   // ✅ NEW: local-vs-remote playable URI (disk cache) + per-video error
   // state, so a failed/offline video shows a clear message instead of a
@@ -1020,6 +1035,19 @@ const VideoPost = memo(function VideoPost({
       setShowEndScreen(false);
     }
   }, [isActive]);
+
+  // ✅ NEW: videos coming up start buffering (paused, silent) BEFORE they are reached, one after another, so the
+  // video being watched gets the internet first. Swiping to them is then instant.
+  useEffect(() => {
+    if (isActive || !preload) return;
+    const tm = setTimeout(() => setPreloadVideo(true), preloadDelay);
+    return () => clearTimeout(tm);
+  }, [isActive, preload, preloadDelay]);
+
+  // ✅ NEW: let go of videos that are no longer close, to free memory and the phone's video decoders.
+  useEffect(() => {
+    if (!isActive && !preload && !keepPrev) { setShouldLoad(false); setPreloadVideo(false); }
+  }, [isActive, preload, keepPrev]);
 
   // ✅ NEW: resolve the actual playable URI — local cached file if this
   // video's already been downloaded this session, remote URL otherwise
@@ -1182,11 +1210,12 @@ const VideoPost = memo(function VideoPost({
       <View style={styles.videoBackground} />
 
       <TouchableOpacity style={styles.videoTouchable} onPress={togglePlay} onLongPress={() => onSaveMedia(item)} delayLongPress={500} activeOpacity={0.9}>
-        {shouldLoad && !videoError ? (
+        {(shouldLoad || preloadVideo) && !videoError ? (
           <Video
             key={retryKey}
             ref={videoRef}
             source={{ uri: playableUri || item.media_url || '' }}
+            {...({ bufferConfig: { minBufferMs: 2000, maxBufferMs: 12000, bufferForPlaybackMs: 1000, bufferForPlaybackAfterRebufferMs: 2000 } } as any)}
             style={videoStyle}
             resizeMode="contain"
             repeat
@@ -3047,8 +3076,10 @@ export default function VideosScreen() {
         />
       );
     }
+    const plan = preloadPlanRef.current.plan.get(item.id);
     return (
       <VideoPost
+        preload={plan?.preload} preloadDelay={plan?.delay} keepPrev={plan?.keep}
         item={item as Post} activePostId={activePostId}
         onLike={handleLike} onComment={handleComment} onGift={handleGift}
         onFollow={handleFollow} onUserPress={handleUserPress} onShare={handleShare}
@@ -3066,6 +3097,37 @@ export default function VideosScreen() {
     if (activeFeedTab !== 'following') return feedItems;
     return feedItems.filter(fi => !isAd(fi) && !isWinnerCard(fi) && (followStatusMap.get((fi as Post).user_id) === true || !!(fi as Post).reposted_by_name));
   }, [feedItems, activeFeedTab, followStatusMap]);
+
+  // ✅ NEW: which videos to get ready. Fast internet: 3 ready to play + 3 warmed. Mobile data: 2 + 2. 2G/3G: 1 + 2.
+  // The one being watched always loads first; the others start one after another.
+  const preloadPlan = useMemo(() => {
+    const plan = new Map<string, { preload: boolean; delay: number; keep: boolean }>();
+    const warm: string[] = [];
+    const list = displayedFeedItems as any[];
+    const idx = activePostId ? list.findIndex(it => it && it.id === activePostId) : -1;
+    const players = isSlow ? 1 : NET_IS_CELLULAR ? 2 : 3;
+    const warmExtra = isSlow ? 2 : NET_IS_CELLULAR ? 2 : 3;
+    const step = isSlow ? 1500 : NET_IS_CELLULAR ? 700 : 250;
+    let found = 0;
+    for (let k = idx >= 0 ? idx + 1 : 0; k < list.length && k <= Math.max(idx, 0) + 10 && found < players + warmExtra; k++) {
+      const it = list[k];
+      if (!it || isAd(it) || isWinnerCard(it) || it.media_type !== 'video' || !it.media_url) continue;
+      found++;
+      if (idx >= 0 && found <= players) plan.set(it.id, { preload: true, delay: found * step, keep: false });
+      warm.push(it.media_url);
+    }
+    for (let k = idx - 1; k >= Math.max(0, idx - 3); k--) {            // keep the one just passed, for a quick swipe back
+      const it = list[k];
+      if (it && !isAd(it) && !isWinnerCard(it) && it.media_type === 'video') { plan.set(it.id, { preload: false, delay: 0, keep: true }); break; }
+    }
+    return { plan, warm };
+  }, [displayedFeedItems, activePostId, isSlow]);
+  const preloadPlanRef = useRef(preloadPlan);
+  preloadPlanRef.current = preloadPlan;
+  useEffect(() => {
+    if (isOffline) return;
+    preloadPlan.warm.forEach(warmVideo);
+  }, [preloadPlan, isOffline]);
 
   // ✅ NEW: get the songs of the next few posts ready BEFORE they appear (fewer on mobile data)
   useEffect(() => {
@@ -3119,7 +3181,7 @@ export default function VideosScreen() {
         snapToInterval={height} snapToAlignment="start" decelerationRate="fast"
         getItemLayout={(_data, index) => ({ length: height, offset: height * index, index })}
         onViewableItemsChanged={onViewableItemsChanged} viewabilityConfig={viewabilityConfig}
-        windowSize={FEED_SETTINGS.windowSize} maxToRenderPerBatch={FEED_SETTINGS.maxToRenderPerBatch}
+        windowSize={Math.max(FEED_SETTINGS.windowSize, 7)} maxToRenderPerBatch={FEED_SETTINGS.maxToRenderPerBatch}
         initialNumToRender={FEED_SETTINGS.initialNumToRender} updateCellsBatchingPeriod={FEED_SETTINGS.updateCellsBatchingPeriod}
         removeClippedSubviews={true}
         refreshControl={
