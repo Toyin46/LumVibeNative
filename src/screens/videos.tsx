@@ -106,7 +106,6 @@ function warmVideo(url: string) {
 // want, as long as they're still in the app" per how this was asked for.
 // Pull-to-refresh (loadVideos(true)) never touches this cache — it only
 // replaces which POSTS are shown, not any already-downloaded video files.
-const videoDiskCache: Map<string, string> = new Map();          // remoteUrl -> local file uri
 const videoDownloadsInFlight: Map<string, Promise<void>> = new Map(); // de-dupes concurrent downloads of the same url
 
 function cacheFilenameForUrl(url: string): string {
@@ -117,7 +116,41 @@ function cacheFilenameForUrl(url: string): string {
   return `vid_${Math.abs(hash)}.mp4`;
 }
 
-const VIDEO_CACHE_DIR = FileSystem.cacheDirectory + 'video-cache/';
+// ⚡ Saved videos now survive closing the app. A file gets its real name only after a COMPLETE download.
+const VIDEO_CACHE_DIR = FileSystem.cacheDirectory + 'video-cache-v2/';
+const VIDEO_MAX_FILES = 20;
+const VIDEO_FILES = new Set<string>();                          // names of videos saved on the phone
+const localVideoUri = (url: string): string | null => {
+  const n = cacheFilenameForUrl(url);
+  return VIDEO_FILES.has(n) ? VIDEO_CACHE_DIR + n : null;
+};
+const VIDEO_FILES_READY: Promise<void> = (async () => {         // learn what is already saved, as the app starts
+  try {
+    FileSystem.deleteAsync(FileSystem.cacheDirectory + 'video-cache/', { idempotent: true }).catch(() => {});  // old folder
+    await FileSystem.makeDirectoryAsync(VIDEO_CACHE_DIR, { intermediates: true }).catch(() => {});
+    for (const n of await FileSystem.readDirectoryAsync(VIDEO_CACHE_DIR)) {
+      if (n.endsWith('.part')) FileSystem.deleteAsync(VIDEO_CACHE_DIR + n, { idempotent: true }).catch(() => {});
+      else VIDEO_FILES.add(n);
+    }
+  } catch {}
+})();
+async function trimVideoCache() {
+  try {
+    const names = (await FileSystem.readDirectoryAsync(VIDEO_CACHE_DIR)).filter(n => !n.endsWith('.part'));
+    if (names.length <= VIDEO_MAX_FILES) return;
+    const infos = await Promise.all(names.map(async n => ({ n, t: ((await FileSystem.getInfoAsync(VIDEO_CACHE_DIR + n)) as any).modificationTime || 0 })));
+    infos.sort((a, b) => a.t - b.t);                            // oldest first
+    for (const x of infos.slice(0, names.length - VIDEO_MAX_FILES)) {
+      VIDEO_FILES.delete(x.n);
+      await FileSystem.deleteAsync(VIDEO_CACHE_DIR + x.n, { idempotent: true });
+    }
+  } catch {}
+}
+function forgetVideo(url: string) {                             // a saved file that will not play
+  const n = cacheFilenameForUrl(url);
+  VIDEO_FILES.delete(n);
+  FileSystem.deleteAsync(VIDEO_CACHE_DIR + n, { idempotent: true }).catch(() => {});
+}
 
 // ✅ NEW: sound that starts INSTANTLY. Songs of the posts you are about to see are loaded ahead of time and kept
 // ready in a small pool, so when a post appears its song just starts — before, the song only began downloading
@@ -235,34 +268,34 @@ const videoBufferConfig = () => NET_IS_SLOW
 // next time if it isn't cached yet. Never blocks or delays the caller —
 // playback always starts immediately from whichever URI is returned.
 function getInitialPlayableUri(remoteUrl: string): string {
-  const cached = videoDiskCache.get(remoteUrl);
-  return cached || remoteUrl;
+  return localVideoUri(remoteUrl) || remoteUrl;
 }
 
 async function ensureVideoCached(remoteUrl: string): Promise<string | null> {
-  if (!remoteUrl) return null;
-  const existing = videoDiskCache.get(remoteUrl);
+  if (!remoteUrl || !/^https?:/.test(remoteUrl)) return null;
+  await VIDEO_FILES_READY;
+  const existing = localVideoUri(remoteUrl);
   if (existing) {
-    try {
-      const info = await FileSystem.getInfoAsync(existing);
-      if (info.exists) return existing;
-      videoDiskCache.delete(remoteUrl); // file vanished (OS cache pressure) — re-download below
-    } catch { videoDiskCache.delete(remoteUrl); }
+    try { const info = await FileSystem.getInfoAsync(existing); if (info.exists) return existing; } catch {}
+    VIDEO_FILES.delete(cacheFilenameForUrl(remoteUrl)); // file vanished (OS cache pressure) — re-download below
   }
 
   if (NET_IS_CELLULAR) return null;   // data saver: don't download a second copy of the video over mobile data (it still plays normally)
 
-  if (videoDownloadsInFlight.has(remoteUrl)) {
-    await videoDownloadsInFlight.get(remoteUrl);
-    return videoDiskCache.get(remoteUrl) || null;
-  }
+  const running = videoDownloadsInFlight.get(remoteUrl);
+  if (running) { await running; return localVideoUri(remoteUrl); }
 
-  const localPath = VIDEO_CACHE_DIR + cacheFilenameForUrl(remoteUrl);
+  const name = cacheFilenameForUrl(remoteUrl);
+  const localPath = VIDEO_CACHE_DIR + name, tmp = localPath + '.part';
   const download = (async () => {
     try {
       await FileSystem.makeDirectoryAsync(VIDEO_CACHE_DIR, { intermediates: true }).catch(() => {});
-      const result = await FileSystem.downloadAsync(remoteUrl, localPath);
-      if (result.status === 200) videoDiskCache.set(remoteUrl, localPath);
+      const result = await FileSystem.downloadAsync(remoteUrl, tmp);
+      if (result.status === 200) {
+        await FileSystem.moveAsync({ from: tmp, to: localPath });
+        VIDEO_FILES.add(name);
+        trimVideoCache();
+      } else await FileSystem.deleteAsync(tmp, { idempotent: true });
     } catch (e) {
       console.warn('[LumVibe] background video cache failed for', remoteUrl, e);
     } finally {
@@ -271,8 +304,22 @@ async function ensureVideoCached(remoteUrl: string): Promise<string | null> {
   })();
   videoDownloadsInFlight.set(remoteUrl, download);
   await download;
-  return videoDiskCache.get(remoteUrl) || null;
+  return localVideoUri(remoteUrl);
 }
+
+// ⚡ Save the coming videos to the phone one at a time, in order. A newer call replaces the older queue.
+let VIDEO_QUEUE_ID = 0;
+async function saveVideosInOrder(urls: string[]) {
+  const id = ++VIDEO_QUEUE_ID;
+  for (const u of urls) {
+    if (id !== VIDEO_QUEUE_ID || NET_IS_CELLULAR) return;
+    await ensureVideoCached(u);
+  }
+}
+
+// ⚡ The last feed, saved on the phone, so videos can show the moment the app opens.
+const FEED_SNAPSHOT_FILE = FileSystem.cacheDirectory + 'feed-snapshot.json';
+const FEED_SNAPSHOT_ITEMS = 12;
 
 export const PAYSTACK_PUBLIC_KEY = 'pk_test_e621a586c2029ce1345fd07fcb8d454882a4098c';
 export const PAYSTACK_TEST_MODE  = true;
@@ -967,7 +1014,7 @@ const VideoPost = memo(function VideoPost({
   // ✅ NEW: local-vs-remote playable URI (disk cache) + per-video error
   // state, so a failed/offline video shows a clear message instead of a
   // silent black screen or a raw console-only error.
-  const [playableUri, setPlayableUri] = useState<string>(item.media_url || '');
+  const [playableUri, setPlayableUri] = useState<string>(() => getInitialPlayableUri(item.media_url || ''));
   const [usedRawFallback, setUsedRawFallback] = useState(false);
   const [videoError,  setVideoError]  = useState(false);
   const [retryKey,    setRetryKey]    = useState(0);         // changing it reloads the player
@@ -1026,6 +1073,8 @@ const VideoPost = memo(function VideoPost({
 
   useEffect(() => {
     if (isActive) {
+      // ⚡ pick saved file or internet only if no player exists yet — switching later would restart the video
+      if (!shouldLoad && !preloadVideo) setPlayableUri(getInitialPlayableUri(item.media_url || ''));
       setShouldLoad(true);
       if (!viewedRef.current) { viewedRef.current = true; onView(item.id); }
       const t = setTimeout(() => { setIsPlaying(true); }, 50);
@@ -1040,7 +1089,10 @@ const VideoPost = memo(function VideoPost({
   // video being watched gets the internet first. Swiping to them is then instant.
   useEffect(() => {
     if (isActive || !preload) return;
-    const tm = setTimeout(() => setPreloadVideo(true), preloadDelay);
+    const tm = setTimeout(() => {
+      if (!shouldLoad && !preloadVideo) setPlayableUri(getInitialPlayableUri(item.media_url || ''));
+      setPreloadVideo(true);
+    }, preloadDelay);
     return () => clearTimeout(tm);
   }, [isActive, preload, preloadDelay]);
 
@@ -1049,27 +1101,11 @@ const VideoPost = memo(function VideoPost({
     if (!isActive && !preload && !keepPrev) { setShouldLoad(false); setPreloadVideo(false); }
   }, [isActive, preload, keepPrev]);
 
-  // ✅ NEW: resolve the actual playable URI — local cached file if this
-  // video's already been downloaded this session, remote URL otherwise
-  // (with a background download kicked off so NEXT time it's cached).
-  // getInitialPlayableUri() is synchronous and returns immediately, so the
-  // very first render already uses the cache if one exists — no flash of
-  // the remote URL first. ensureVideoCached() then confirms the cached
-  // file genuinely still exists on disk (OS cache pressure can evict
-  // files), and starts the download if it wasn't cached yet.
+  // ⚡ only a changed video link replaces what the player is using
   useEffect(() => {
-    if (!shouldLoad || !item.media_url) return;
-    let cancelled = false;
     setVideoError(false);
-    setPlayableUri(getInitialPlayableUri(item.media_url));
-    ensureVideoCached(item.media_url).then(localUri => {
-      if (cancelled) return;
-      if (localUri) setPlayableUri(localUri);
-      // ✅ CHANGED: with no internet and no saved copy we no longer close the post with an error card.
-      // The top banner says "No internet"; the post keeps its spinner and plays as soon as the network is back.
-    });
-    return () => { cancelled = true; };
-  }, [shouldLoad, item.media_url, isOffline]);
+    setPlayableUri(getInitialPlayableUri(item.media_url || ''));
+  }, [item.media_url]);
 
   // ✅ NEW: internet is back → try again straight away
   useEffect(() => {
@@ -1228,6 +1264,11 @@ const VideoPost = memo(function VideoPost({
             onEnd={handleEnd}
             onError={(err) => {
               console.log('Video error:', err);
+              const remote = item.media_url || '';
+              // ⚡ a damaged saved file → delete it and play from the internet
+              if (playableUri.startsWith('file') && /^https?:/.test(remote)) { forgetVideo(remote); setPlayableUri(remote); return; }
+              // ⚡ internet dropped but this video is saved → play the saved copy
+              if (isOffline && localVideoUri(remote) && playableUri !== localVideoUri(remote)) { setPlayableUri(localVideoUri(remote)!); return; }
               // Data saver safety net: if the smaller version isn't ready/available, play the original file instead of failing.
               if (!usedRawFallback && item.raw_media_url && item.raw_media_url !== item.media_url && playableUri === item.media_url) {
                 setUsedRawFallback(true); setPlayableUri(item.raw_media_url); return;
@@ -2344,6 +2385,8 @@ export default function VideosScreen() {
   const weeklyWinnersRef = useRef<WeeklyWinner[]>([]);
 
   const videoCacheRef        = useRef<{ data: FeedItem[]; timestamp: number } | null>(null);
+  const freshArrivedRef      = useRef(false);   // the real feed has come from the server
+  const showingSnapshotRef   = useRef(false);   // the saved feed is on screen, waiting to be refreshed
   const VIDEO_CACHE_DURATION = 90000;
 
   const viewerCity = useMemo(() => {
@@ -2367,8 +2410,47 @@ export default function VideosScreen() {
     return () => { supabase.removeChannel(videosChannel); };
   }, []);
 
+  // ⚡ show the last saved feed at once, while the new one loads behind it
+  useEffect(() => {
+    if (!userId) return;
+    (async () => {
+      try {
+        const [text] = await Promise.all([FileSystem.readAsStringAsync(FEED_SNAPSHOT_FILE), VIDEO_FILES_READY]);
+        const snap = JSON.parse(text);
+        if (freshArrivedRef.current || snap.userId !== userId || !snap.items?.length) return;
+        showingSnapshotRef.current = true;
+        setFollowStatusMap(new Map<string, boolean>(snap.follows));
+        setPosts(snap.items.filter((i: FeedItem) => !isAd(i) && !isWinnerCard(i)));
+        setFeedItems(snap.items);
+        setLoading(false);
+      } catch { /* nothing saved yet */ }
+    })();
+  }, [userId]);
+
+  // ⚡ new feed arrives: keep the video being watched (and those above it) in place, put the new ones after it
+  const showFreshFeed = (fresh: FeedItem[]) => {
+    const merge = showingSnapshotRef.current;
+    showingSnapshotRef.current = false;
+    freshArrivedRef.current = true;
+    if (!merge) { setFeedItems(fresh); return; }
+    const watching = lastActivePostRef.current;
+    setFeedItems(prev => {
+      const at = prev.findIndex(i => i.id === watching);
+      if (at < 0) return fresh;
+      const byId = new Map(fresh.map(i => [i.id, i]));
+      const head = prev.slice(0, at + 1).map(old => {
+        const next: any = byId.get(old.id);
+        if (!next) return old;
+        return isAd(next) || isWinnerCard(next) ? next : { ...next, media_url: (old as Post).media_url };
+      });
+      const kept = new Set(head.map(i => i.id));
+      return [...head, ...fresh.filter(i => !kept.has(i.id))];
+    });
+  };
+
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
+    showingSnapshotRef.current = false;   // pull-to-refresh always shows the newest order
     videoCacheRef.current = null;
     await Promise.all([loadVideos(true), loadWeeklyWinners()]);
     setRefreshing(false);
@@ -2601,7 +2683,14 @@ export default function VideosScreen() {
       });
 
       videoCacheRef.current = { data: itemsWithAds, timestamp: Date.now() };
-      setFeedItems(itemsWithAds);
+      showFreshFeed(itemsWithAds);
+      if (userId) {                       // ⚡ remember this feed for the next app opening
+        FileSystem.writeAsStringAsync(FEED_SNAPSHOT_FILE, JSON.stringify({
+          userId,
+          items: itemsWithAds.slice(0, FEED_SNAPSHOT_ITEMS),
+          follows: userIds.filter(id => id !== userId).map(id => [id, followingSet.has(id)]),
+        })).catch(() => {});
+      }
       await loadFollowStatus(userIds);
     } catch (e: any) {
       // ✅ FIX: this used to Alert.alert the raw error object — for a
@@ -3098,14 +3187,14 @@ export default function VideosScreen() {
     return feedItems.filter(fi => !isAd(fi) && !isWinnerCard(fi) && (followStatusMap.get((fi as Post).user_id) === true || !!(fi as Post).reposted_by_name));
   }, [feedItems, activeFeedTab, followStatusMap]);
 
-  // ✅ NEW: which videos to get ready. Fast internet: 3 ready to play + 3 warmed. Mobile data: 2 + 2. 2G/3G: 1 + 2.
+  // ✅ NEW: which videos to get ready. Wi-Fi: 3 ready to play + 3 warmed. Mobile data: 3 + 2. 2G/3G: 1 + 2.
   // The one being watched always loads first; the others start one after another.
   const preloadPlan = useMemo(() => {
     const plan = new Map<string, { preload: boolean; delay: number; keep: boolean }>();
     const warm: string[] = [];
     const list = displayedFeedItems as any[];
     const idx = activePostId ? list.findIndex(it => it && it.id === activePostId) : -1;
-    const players = isSlow ? 1 : NET_IS_CELLULAR ? 2 : 3;
+    const players = isSlow ? 1 : 3;
     const warmExtra = isSlow ? 2 : NET_IS_CELLULAR ? 2 : 3;
     const step = isSlow ? 1500 : NET_IS_CELLULAR ? 700 : 250;
     let found = 0;
@@ -3127,6 +3216,16 @@ export default function VideosScreen() {
   useEffect(() => {
     if (isOffline) return;
     preloadPlan.warm.forEach(warmVideo);
+  }, [preloadPlan, isOffline]);
+
+  // ⚡ on Wi-Fi, also save the next 3 videos (then the current one) to the phone
+  useEffect(() => {
+    if (isOffline || !activePostId) return;
+    const current = (displayedFeedItems as any[]).find(i => i.id === activePostId);
+    const urls = preloadPlan.warm.slice(0, 3);
+    if (current?.media_type === 'video' && current.media_url) urls.push(current.media_url);
+    const tm = setTimeout(() => { saveVideosInOrder(urls); }, 1500);   // let the video being watched start first
+    return () => clearTimeout(tm);
   }, [preloadPlan, isOffline]);
 
   // ✅ NEW: get the songs of the next few posts ready BEFORE they appear (fewer on mobile data)
@@ -3181,7 +3280,7 @@ export default function VideosScreen() {
         snapToInterval={height} snapToAlignment="start" decelerationRate="fast"
         getItemLayout={(_data, index) => ({ length: height, offset: height * index, index })}
         onViewableItemsChanged={onViewableItemsChanged} viewabilityConfig={viewabilityConfig}
-        windowSize={Math.max(FEED_SETTINGS.windowSize, 7)} maxToRenderPerBatch={FEED_SETTINGS.maxToRenderPerBatch}
+        windowSize={Math.max(FEED_SETTINGS.windowSize, 9)} maxToRenderPerBatch={FEED_SETTINGS.maxToRenderPerBatch}
         initialNumToRender={FEED_SETTINGS.initialNumToRender} updateCellsBatchingPeriod={FEED_SETTINGS.updateCellsBatchingPeriod}
         removeClippedSubviews={true}
         refreshControl={
@@ -3625,4 +3724,4 @@ const styles = StyleSheet.create({
   sendCommentButton:    { width: 40, height: 40, borderRadius: 20, backgroundColor: '#00ff88', justifyContent: 'center', alignItems: 'center' },
   sendCommentButtonDisabled: { opacity: 0.5 },
   disabled:             { opacity: 0.5 },
-});
+});
