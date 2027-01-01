@@ -34,6 +34,7 @@ import BoostSheet, { fetchBoosts, markBoostSeen } from '../boost/BoostSheet';   
 import { notifyPostLike, notifyNewFollower, notifyPostComment } from '../utils/notificationHelpers';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import WelcomeQuest from '../components/WelcomeQuest';
+import BirthdayPrompt from '../components/BirthdayPrompt';
 //import { BannerAd, BannerAdSize, TestIds } from 'react-native-google-mobile-ads';
 import { useTranslation } from '../locales/LanguageContext';
 import AdSlot from '../components/AdSlot';  // ✅ NEW: real AdMob native ad in the feed
@@ -3155,6 +3156,7 @@ export default function VideosScreen() {
 
       <ChallengeBanner top={HEADER_HEIGHT + 56} />
       <WelcomeQuest top={HEADER_HEIGHT + 104} />
+      <BirthdayPrompt />
 
       {/* ✅ NEW: LUMVIBE header + Vibe/Following tabs — fixed on top, safe-area aware for any device */}
       <View style={[styles.topHeaderWrap, { height: HEADER_HEIGHT }]} pointerEvents="box-none">

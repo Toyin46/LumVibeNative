@@ -45,6 +45,7 @@ import { supabase } from '../config/supabase';
 import { generateReferralCode, processReferralReward } from '../utils/referralRewards';
 import { savePendingReferral, peekPendingReferralCode } from '../utils/referralUtils';
 import PendingInviteBanner from '../components/PendingInviteBanner';       // ✅ NEW
+import BirthdayInput, { BDay, emptyBDay, isBDayEmpty, birthdayError } from '../components/BirthdayInput';
 import { useNavigation } from '@react-navigation/native';
 import * as Contacts from 'expo-contacts';
 
@@ -403,6 +404,7 @@ export default function SignupScreen() {
   const [showPassword,        setShowPassword]        = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [agreedToTerms,       setAgreedToTerms]       = useState(false);
+  const [birthday,            setBirthday]            = useState<BDay>(emptyBDay);
 
   const [showContactInvite,   setShowContactInvite]   = useState(false);
   const [newReferralCode,     setNewReferralCode]      = useState('');
@@ -426,6 +428,11 @@ export default function SignupScreen() {
     if (!email || !password || !username || !displayName) {
       Alert.alert('Missing Information', 'Please fill in all required fields');
       return;
+    }
+
+    if (!isBDayEmpty(birthday)) {                       // optional, but if started it must be correct
+      const bErr = birthdayError(birthday);
+      if (bErr) { Alert.alert('Birthday', bErr); return; }
     }
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -623,6 +630,11 @@ export default function SignupScreen() {
             }
 
             throw profileError;
+          }
+
+          // Birthday is saved privately. If it cannot be saved yet, the app asks again later.
+          if (!isBDayEmpty(birthday)) {
+            try { await supabase.rpc('set_my_birthday', { p_day: Number(birthday.d), p_month: Number(birthday.m), p_year: Number(birthday.y) }); } catch { /* asked again later */ }
           }
 
           console.log('✅ Profile created successfully');
@@ -833,6 +845,11 @@ export default function SignupScreen() {
                   />
                 </TouchableOpacity>
               </View>
+            </View>
+
+            <View style={s.inputGroup}>
+              <Text style={s.label}>Birthday (Optional) 🎂</Text>
+              <BirthdayInput value={birthday} onChange={setBirthday} />
             </View>
 
             <View style={s.inputGroup}>
