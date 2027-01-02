@@ -23,7 +23,7 @@ import {
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Video from 'react-native-video';
-import { createAudioPlayer, AudioModule, type AudioPlayer, type AudioStatus } from 'expo-audio';
+import { createAudioPlayer, AudioModule, useAudioRecorder, RecordingPresets, type AudioPlayer, type AudioStatus } from 'expo-audio';
 import * as MediaLibrary from 'expo-media-library';
 import * as FileSystem from 'expo-file-system/legacy';
 import { Feather, MaterialCommunityIcons } from '@expo/vector-icons';
@@ -521,6 +521,7 @@ interface Comment {
   display_name: string; user_photo_url?: string; text: string;
   likes_count: number; replies_count: number; liked_by: string[];
   parent_comment_id?: string; created_at: string;
+  audio_url?: string | null; audio_duration?: number | null;
   parent_comment?: { username: string; display_name: string; text: string };
 }
 interface AdItem        { id: string; isAd: true; adIndex: number }
@@ -1254,12 +1255,20 @@ const VideoPost = memo(function VideoPost({
   }, [navigation]);
 
   const videoStyle = { width, height };
+  const { heart, pop } = useHeartPop();
+  const gestures = usePostGestures({
+    onSingle: togglePlay,
+    onDouble: () => { pop(!isLiked); onLike(item); },
+    onSwipeLeft: () => onComment(item),
+  });
 
   return (
     <View style={styles.videoContainer}>
       <View style={styles.videoBackground} />
 
-      <TouchableOpacity style={styles.videoTouchable} onPress={togglePlay} onLongPress={() => onSaveMedia(item)} delayLongPress={500} activeOpacity={0.9}>
+      {/* the View listens for taps and swipes (TouchableOpacity does not pass touch events on) */}
+      <View style={styles.videoTouchable} collapsable={false} {...gestures}>
+      <TouchableOpacity style={styles.videoTouchable} onLongPress={() => onSaveMedia(item)} delayLongPress={500} activeOpacity={0.9}>
         {(shouldLoad || preloadVideo) && !videoError ? (
           <Video
             key={retryKey}
@@ -1329,6 +1338,7 @@ const VideoPost = memo(function VideoPost({
             <Text style={{ color: '#888', fontSize: 13, marginTop: 6, textAlign: 'center' }}>
               {isOffline ? 'Please connect to Wi-Fi or mobile data.' : 'Check your connection and try again.'}
             </Text>
+            <View {...stopTouch}>
             <TouchableOpacity
               style={{ marginTop: 16, backgroundColor: '#00ff88', paddingHorizontal: 20, paddingVertical: 8, borderRadius: 20 }}
               onPress={() => {
@@ -1343,6 +1353,7 @@ const VideoPost = memo(function VideoPost({
             >
               <Text style={{ color: '#000', fontWeight: '700', fontSize: 13 }}>Retry</Text>
             </TouchableOpacity>
+            </View>
           </View>
         ) : (
           <View style={[videoStyle, { backgroundColor: '#111', justifyContent: 'center', alignItems: 'center' }]}>
@@ -1389,6 +1400,8 @@ const VideoPost = memo(function VideoPost({
           </View>
         )}
       </TouchableOpacity>
+      </View>
+      {heart}
 
       <EntryChip postId={String(item.id)} top={topOffset + 6} left={72} />
 
@@ -1802,6 +1815,52 @@ const VideoPost = memo(function VideoPost({
 // pre-baked watermarked_url when available.) ────────────────────────────────
 
 // ─── FLOATING CHAMPION (moved here from the old Home feed) ───────────────────
+// ⚡ Screen gestures. Uses plain touch events, so scrolling up/down and photo sliding still work.
+function usePostGestures(actions: { onSingle?: () => void; onDouble: () => void; onSwipeLeft?: () => void }) {
+  const act = useRef(actions); act.current = actions;
+  const start = useRef<{ x: number; y: number; t: number } | null>(null);
+  const lastTap = useRef(0);
+  const timer = useRef<any>(null);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  return {
+    onTouchStart: (e: any) => {
+      const n = e.nativeEvent;
+      start.current = n.touches.length === 1 ? { x: n.pageX, y: n.pageY, t: Date.now() } : null;
+    },
+    onTouchCancel: () => { start.current = null; },
+    onTouchEnd: (e: any) => {
+      const a = start.current; start.current = null;
+      if (!a) return;
+      const dx = e.nativeEvent.pageX - a.x, dy = e.nativeEvent.pageY - a.y, now = Date.now();
+      if (dx < -70 && Math.abs(dx) > Math.abs(dy) * 2) { act.current.onSwipeLeft?.(); return; }
+      if (Math.abs(dx) > 12 || Math.abs(dy) > 12 || now - a.t > 300) return;   // a scroll or a long press
+      clearTimeout(timer.current);
+      if (now - lastTap.current < 280) { lastTap.current = 0; act.current.onDouble(); return; }
+      lastTap.current = now;
+      timer.current = setTimeout(() => act.current.onSingle?.(), 280);          // wait to see if a 2nd tap comes
+    },
+  };
+}
+const stopTouch = { onTouchStart: (e: any) => e.stopPropagation(), onTouchEnd: (e: any) => e.stopPropagation() };
+
+function useHeartPop() {
+  const anim = useRef(new Animated.Value(0)).current;
+  const [liked, setLiked] = useState(true);
+  const pop = (nowLiked: boolean) => {
+    setLiked(nowLiked); anim.setValue(0);
+    Animated.timing(anim, { toValue: 1, duration: 700, useNativeDriver: true }).start();
+  };
+  const heart = (
+    <View pointerEvents="none" style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center' }]}>
+      <Animated.Text style={{ fontSize: 96, opacity: anim.interpolate({ inputRange: [0, 0.1, 0.7, 1], outputRange: [0, 1, 1, 0] }),
+        transform: [{ scale: anim.interpolate({ inputRange: [0, 0.25, 0.4, 1], outputRange: [0.3, 1.2, 1, 1] }) }] }}>
+        {liked ? '💚' : '💔'}
+      </Animated.Text>
+    </View>
+  );
+  return { heart, pop };
+}
+
 function FloatingChampion({ winner, onPress, isOfficial, top }: { winner: WeeklyWinner; onPress: () => void; isOfficial: boolean; top: number }) {
   const pulse     = useRef(new Animated.Value(0)).current;
   const ringScale = useRef(new Animated.Value(1)).current;
@@ -1815,10 +1874,39 @@ function FloatingChampion({ winner, onPress, isOfficial, top }: { winner: Weekly
       Animated.timing(ringScale, { toValue: 1,    duration: 0,    useNativeDriver: true }),
     ])).start();
   }, []);
+  // ⚡ the circle can be dragged anywhere; the phone remembers where it was left
+  const pos = useRef(new Animated.ValueXY()).current;
+  const saved = useRef({ x: 0, y: 0 });
+  const topRef = useRef(top); topRef.current = top;
+  const POS_FILE = FileSystem.documentDirectory + 'champion-pos.json';
+  const keepInside = (x: number, y: number) => ({
+    x: Math.max(-(width - 90), Math.min(6, x)),
+    y: Math.max(50 - topRef.current, Math.min(height - topRef.current - 240, y)),
+  });
+  useEffect(() => {
+    FileSystem.readAsStringAsync(POS_FILE).then(text => {
+      const p = JSON.parse(text);
+      saved.current = keepInside(p.x, p.y);
+      pos.setValue(saved.current);
+    }).catch(() => {});
+  }, []);
+  const drop = (dx: number, dy: number) => {
+    saved.current = keepInside(saved.current.x + dx, saved.current.y + dy);
+    pos.setValue(saved.current);
+    FileSystem.writeAsStringAsync(POS_FILE, JSON.stringify(saved.current)).catch(() => {});
+  };
+  const drag = useRef(PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (_, g) => Math.abs(g.dx) > 6 || Math.abs(g.dy) > 6,   // a simple tap still opens the profile
+    onPanResponderMove: (_, g) => pos.setValue(keepInside(saved.current.x + g.dx, saved.current.y + g.dy)),
+    onPanResponderRelease: (_, g) => drop(g.dx, g.dy),
+    onPanResponderTerminate: (_, g) => drop(g.dx, g.dy),
+    onPanResponderTerminationRequest: () => false,
+  })).current;
   const glowOpacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.45, 1] });
   const ringOpacity = ringScale.interpolate({ inputRange: [1, 1.55], outputRange: [0.7, 0] });
   return (
-    <TouchableOpacity style={[floatStyles.container, { top }]} onPress={onPress} activeOpacity={0.85}>
+    <Animated.View {...drag.panHandlers} style={[floatStyles.container, { top, transform: pos.getTranslateTransform() }]}>
+    <TouchableOpacity style={{ alignItems: 'center', width: 62 }} onPress={onPress} activeOpacity={0.85}>
       <Animated.View style={[floatStyles.ring, { transform: [{ scale: ringScale }], opacity: ringOpacity }]} pointerEvents="none" />
       <Animated.View style={[floatStyles.halo, { opacity: glowOpacity }]} pointerEvents="none" />
       <LinearGradient colors={['#FFD700', '#FFA500', '#FFD700']} style={floatStyles.avatarBorder}>
@@ -1832,6 +1920,7 @@ function FloatingChampion({ winner, onPress, isOfficial, top }: { winner: Weekly
         <Text style={floatStyles.labelName} numberOfLines={1}>{winner.display_name.length > 10 ? winner.display_name.slice(0, 10) + '…' : winner.display_name}</Text>
       </View>
     </TouchableOpacity>
+    </Animated.View>
   );
 }
 
@@ -1862,6 +1951,114 @@ function fmtClock(sec: number): string { const s = Math.max(0, Math.floor(sec));
 
 // Only one photo/voice/text-post sound may play at any moment: a new one stops the previous.
 let stopCurrentPostAudio: (() => void) | null = null;
+
+// ─── VOICE COMMENTS ─────────────────────────────────────────────────────────
+const VOICE_MAX_SECONDS = 60;
+let stopCurrentVoice: (() => void) | null = null;   // only one voice comment plays at a time
+const playbackAudioMode = () => AudioModule.setAudioModeAsync({ playsInSilentMode: true, allowsRecording: false, shouldPlayInBackground: false, interruptionMode: 'mixWithOthers' } as any).catch(() => {});
+
+function VoiceBubble({ url, seconds, onStart }: { url: string; seconds: number; onStart: () => void }) {
+  const [playing, setPlaying] = useState(false);
+  const [pos, setPos] = useState(0);
+  const player = useRef<AudioPlayer | null>(null);
+  const sub = useRef<any>(null);
+  const stop = useRef(() => {
+    try { sub.current?.remove(); player.current?.pause(); player.current?.remove(); } catch {}
+    sub.current = null; player.current = null; setPlaying(false); setPos(0);
+  }).current;
+  useEffect(() => () => stop(), []);
+  const toggle = () => {
+    const p = player.current;
+    if (p) { if (playing) { p.pause(); setPlaying(false); } else { p.play(); setPlaying(true); } return; }
+    stopCurrentVoice?.(); stopCurrentVoice = stop; onStart();
+    try {
+      const np = createAudioPlayer({ uri: url });
+      player.current = np;
+      sub.current = np.addListener('playbackStatusUpdate', (st: AudioStatus) => {
+        setPos(st.currentTime || 0);
+        if (st.didJustFinish) stop();
+      });
+      np.play(); setPlaying(true);
+    } catch { stop(); }
+  };
+  return (
+    <TouchableOpacity onPress={toggle} activeOpacity={0.8} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, alignSelf: 'flex-start', backgroundColor: '#1a1a1a', borderRadius: 18, paddingHorizontal: 14, paddingVertical: 8, marginTop: 6 }}>
+      <Feather name={playing ? 'pause' : 'play'} size={18} color="#00ff88" />
+      <View style={{ width: 120, height: 4, borderRadius: 2, backgroundColor: '#333' }}>
+        <View style={{ width: `${Math.min(100, (pos / (seconds || 1)) * 100)}%`, height: 4, borderRadius: 2, backgroundColor: '#00ff88' }} />
+      </View>
+      <Text style={{ color: '#aaa', fontSize: 12 }}>{fmtClock(playing ? pos : seconds)}</Text>
+    </TouchableOpacity>
+  );
+}
+
+// Mic button. Tap to record, then send or delete.
+function VoiceRecorder({ onStart, onSend }: { onStart: () => void; onSend: (uri: string, seconds: number) => Promise<boolean> }) {
+  const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const [stage, setStage] = useState<'idle' | 'recording' | 'ready' | 'sending'>('idle');
+  const [secs, setSecs] = useState(0);
+  const began = useRef(0);
+  const file = useRef('');
+  const busy = useRef(false);
+
+  const start = async () => {
+    if (busy.current) return;
+    busy.current = true;
+    try {
+      const perm = await AudioModule.requestRecordingPermissionsAsync();
+      if (!perm.granted) { Alert.alert('Microphone', 'Please allow the microphone to record a voice comment.'); return; }
+      stopCurrentVoice?.(); onStart();
+      await AudioModule.setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true } as any);
+      await recorder.prepareToRecordAsync();
+      recorder.record();
+      began.current = Date.now(); setSecs(0); setStage('recording');
+    } catch (e) { console.warn('Record failed:', e); Alert.alert('Error', 'Could not start recording.'); playbackAudioMode(); }
+    finally { busy.current = false; }
+  };
+  const finish = async () => {
+    try { await recorder.stop(); file.current = recorder.uri || ''; } catch {}
+    await playbackAudioMode();
+  };
+  useEffect(() => {
+    if (stage !== 'recording') return;
+    const tick = setInterval(() => {
+      const n = Math.floor((Date.now() - began.current) / 1000);
+      setSecs(Math.min(n, VOICE_MAX_SECONDS));
+      if (n >= VOICE_MAX_SECONDS) { clearInterval(tick); setStage('ready'); finish(); }
+    }, 250);
+    return () => clearInterval(tick);
+  }, [stage]);
+  useEffect(() => () => { playbackAudioMode(); }, []);   // closing the screen ends recording
+
+  const remove = async () => { if (stage === 'recording') await finish(); file.current = ''; setStage('idle'); };
+  const send = async () => {
+    const length = Math.max(1, secs);
+    const wasRecording = stage === 'recording';
+    setStage('sending');
+    if (wasRecording) await finish();
+    const ok = !!file.current && await onSend(file.current, length);
+    setStage(ok ? 'idle' : 'ready');
+  };
+
+  return (
+    <>
+      <TouchableOpacity onPress={start} activeOpacity={0.7} style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: '#00ff88', alignItems: 'center', justifyContent: 'center' }}>
+        <Feather name="mic" size={20} color="#000" />
+      </TouchableOpacity>
+      {stage !== 'idle' && (
+        <View style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, backgroundColor: '#0a0a0a', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16 }}>
+          <TouchableOpacity onPress={remove} disabled={stage === 'sending'} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+            <Feather name="trash-2" size={22} color="#ff4444" />
+          </TouchableOpacity>
+          <Text style={{ color: '#fff', fontSize: 14 }}>{stage === 'recording' ? '🔴 Recording ' : '🎤 Ready to send '}{fmtClock(secs)}</Text>
+          <TouchableOpacity onPress={send} disabled={stage === 'sending'} style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: '#00ff88', alignItems: 'center', justifyContent: 'center' }}>
+            {stage === 'sending' ? <ActivityIndicator size="small" color="#000" /> : <Feather name="send" size={20} color="#000" />}
+          </TouchableOpacity>
+        </View>
+      )}
+    </>
+  );
+}
 
 const MediaPost = memo(function MediaPost({
   item, activePostId, onLike, onComment, onGift, onFollow, onUserPress, onShare, onDelete, onReport, user, onView, followStatusMap, vibeRoomMap, topOffset, onRepost, onUseSound,
@@ -1991,6 +2188,13 @@ const MediaPost = memo(function MediaPost({
   // Voice / text posts have no file to save, so the download button opens Share instead
   const handleDownloadPress = () => { if (kind === 'image') saveImage(); else onShare(item); };
 
+  const { heart, pop } = useHeartPop();
+  const gestures = usePostGestures({
+    onDouble: () => { pop(!isLiked); onLike(item); },
+    // posts with several photos keep sideways sliding for the photos
+    onSwipeLeft: kind === 'image' && photoUrls.length > 1 ? undefined : () => onComment(item),
+  });
+
   const grad = TEXT_GRADIENTS[hashStr(item.id) % TEXT_GRADIENTS.length];
   const bars = useMemo(() => Array.from({ length: 36 }, (_, i) => 14 + ((hashStr(item.id + i) % 100) / 100) * 56), [item.id]);
   const progress = durSec > 0 ? Math.min(1, posSec / durSec) : 0;
@@ -2005,6 +2209,7 @@ const MediaPost = memo(function MediaPost({
       )}
 
       {/* ── page background, by post type ── */}
+      <View style={StyleSheet.absoluteFill} collapsable={false} {...gestures}>
       {kind === 'image' && <PhotoCarousel urls={photoUrls} topOffset={topOffset} onIndexChange={setPhotoIdx} />}
       {kind === 'text' && (
         <LinearGradient colors={grad} style={StyleSheet.absoluteFill}>
@@ -2028,13 +2233,18 @@ const MediaPost = memo(function MediaPost({
               ))}
             </View>
             <Text style={{ color: '#9fb8ad', fontSize: 13, marginTop: 10 }}>{fmtClock(posSec)} / {fmtClock(durSec)}</Text>
+            <View {...stopTouch}>
             <TouchableOpacity onPress={togglePlay} activeOpacity={0.8}
               style={{ marginTop: 20, width: 68, height: 68, borderRadius: 34, backgroundColor: '#00ff88', alignItems: 'center', justifyContent: 'center' }}>
               <Feather name={playing ? 'pause' : 'play'} size={30} color="#000" />
             </TouchableOpacity>
+            </View>
           </View>
         </LinearGradient>
       )}
+
+      </View>
+      {heart}
 
       {kind !== 'text' && (
         <LinearGradient colors={['transparent', 'rgba(0,0,0,0.75)']} style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 320 }} pointerEvents="none" />
@@ -2915,20 +3125,29 @@ export default function VideosScreen() {
           const { data: parentData } = await supabase.from('comments').select('text, user_id').eq('id', comment.parent_comment_id).single();
           if (parentData) { const pu = usersMap.get(parentData.user_id); parentComment = { username: pu?.username || 'unknown', display_name: pu?.display_name || 'Unknown', text: parentData.text }; }
         }
-        return { id: comment.id, post_id: comment.post_id, user_id: comment.user_id, username: u?.username || 'unknown', display_name: u?.display_name || 'Unknown User', user_photo_url: u?.avatar_url, text: comment.text, likes_count: likes.count, replies_count: comment.replies_count || 0, liked_by: likes.users, parent_comment_id: comment.parent_comment_id, created_at: comment.created_at, parent_comment: parentComment };
+        return { id: comment.id, post_id: comment.post_id, user_id: comment.user_id, username: u?.username || 'unknown', display_name: u?.display_name || 'Unknown User', user_photo_url: u?.avatar_url, text: comment.text, likes_count: likes.count, replies_count: comment.replies_count || 0, liked_by: likes.users, audio_url: comment.audio_url, audio_duration: comment.audio_duration, parent_comment_id: comment.parent_comment_id, created_at: comment.created_at, parent_comment: parentComment };
       }));
       setComments(formattedComments);
     } catch (e: any) { Alert.alert('Error', 'Failed to load comments'); }
     finally { setLoadingComments(false); }
   }, [userId]);
 
-  const handleCommentSubmit = useCallback(async () => {
-    if (!commentText.trim() || !selectedPost || !userId || submittingComment) return;
-    const trimmedText = commentText.trim();
-    if (trimmedText.length < 1 || trimmedText.length > 500) { Alert.alert('Error', trimmedText.length < 1 ? 'Comment cannot be empty' : 'Comment too long (max 500)'); return; }
+  const handleCommentSubmit = useCallback(async (voice?: any): Promise<boolean> => {
+    const isVoice = typeof voice?.uri === 'string';   // the send button passes a press event, not a recording
+    if ((!isVoice && !commentText.trim()) || !selectedPost || !userId || submittingComment) return false;
+    const trimmedText = isVoice ? '🎤 Voice note' : commentText.trim();
+    if (trimmedText.length < 1 || trimmedText.length > 500) { Alert.alert('Error', trimmedText.length < 1 ? 'Comment cannot be empty' : 'Comment too long (max 500)'); return false; }
     setSubmittingComment(true);
     try {
-      const { data: newComment, error: insertError } = await supabase.from('comments').insert({ post_id: selectedPost.id, user_id: userId, text: trimmedText, parent_comment_id: replyingTo?.id || null, replies_count: 0 }).select().single();
+      let audio: { audio_url: string; audio_duration: number } | {} = {};
+      if (isVoice) {
+        const bytes = await (await fetch(voice.uri)).arrayBuffer();
+        const path = `${userId}/voice-comments/${Date.now()}.m4a`;
+        const { error: uploadError } = await supabase.storage.from('posts').upload(path, bytes, { contentType: 'audio/mp4' });
+        if (uploadError) throw uploadError;
+        audio = { audio_url: supabase.storage.from('posts').getPublicUrl(path).data.publicUrl, audio_duration: voice.seconds };
+      }
+      const { data: newComment, error: insertError } = await supabase.from('comments').insert({ ...audio, post_id: selectedPost.id, user_id: userId, text: trimmedText, parent_comment_id: replyingTo?.id || null, replies_count: 0 }).select().single();
       if (insertError) throw insertError;
       if (replyingTo) { const { data: parentComment } = await supabase.from('comments').select('replies_count').eq('id', replyingTo.id).single(); if (parentComment) await supabase.from('comments').update({ replies_count: (parentComment.replies_count || 0) + 1 }).eq('id', replyingTo.id); }
       if (selectedPost.user_id !== userId) {
@@ -2947,7 +3166,8 @@ export default function VideosScreen() {
       setPosts(prev => prev.map(updateComments));
       setFeedItems(prev => prev.map(item => (!isAd(item) && !isWinnerCard(item)) ? updateComments(item as Post) : item));
       await handleComment(selectedPost);
-    } catch (error: any) { Alert.alert('Error', 'Failed to post comment.'); }
+      return true;
+    } catch (error: any) { Alert.alert('Error', 'Failed to post comment.'); return false; }
     finally { setSubmittingComment(false); }
   }, [commentText, selectedPost, userId, submittingComment, replyingTo, userProfile]);
 
@@ -2960,6 +3180,16 @@ export default function VideosScreen() {
       else         await supabase.from('comment_likes').insert({ comment_id: comment.id, user_id: userId });
     } catch (error: any) { if (selectedPost) await handleComment(selectedPost); }
   }, [userId, selectedPost]);
+
+  const pausedForVoice = useRef(false);
+  const pauseFeed = useCallback(() => { pausedForVoice.current = true; setActivePostId(null); }, []);
+  useEffect(() => {
+    if (commentModalVisible) return;
+    stopCurrentVoice?.();
+    // resume only if we paused it, and only if the user is still on this screen
+    if (pausedForVoice.current && navigation.isFocused() && lastActivePostRef.current) setActivePostId(lastActivePostRef.current);
+    pausedForVoice.current = false;
+  }, [commentModalVisible]);
 
   const handleReply       = useCallback((comment: Comment) => { setReplyingTo(comment); setCommentText(''); }, []);
   const handleCancelReply = useCallback(() => { setReplyingTo(null); setCommentText(''); }, []);
@@ -3478,7 +3708,9 @@ export default function VideosScreen() {
                         <Text style={styles.commentTime}>{formatCommentTime(item.created_at)}</Text>
                       </View>
                       {item.parent_comment && (<View style={styles.replyingToContainer}><Feather name="corner-down-right" size={14} color="#00ff88" /><Text style={styles.replyingToText}>Replying to @{item.parent_comment.username}</Text></View>)}
-                      <Text style={styles.commentText}>{item.text}</Text>
+                      {item.audio_url
+                        ? <VoiceBubble url={item.audio_url} seconds={item.audio_duration || 0} onStart={pauseFeed} />
+                        : <Text style={styles.commentText}>{item.text}</Text>}
                       <View style={styles.commentActions}>
                         <TouchableOpacity style={styles.commentActionButton} onPress={() => handleCommentLike(item)} activeOpacity={0.7}>
                           <Feather name="heart" size={16} color={item.liked_by?.includes(userId) ? '#00ff88' : '#666'} />
@@ -3510,9 +3742,13 @@ export default function VideosScreen() {
             <View style={styles.commentInputRow}>
               {userProfile?.avatar_url ? <Image source={{ uri: userProfile.avatar_url }} style={styles.commentInputAvatar} /> : <View style={[styles.commentInputAvatar, styles.avatarPlaceholder]}><Feather name="user" size={16} color="#00ff88" /></View>}
               <TextInput style={styles.commentInput} value={commentText} onChangeText={setCommentText} placeholder={replyingTo ? `${t.comments.replyPlaceholder} @${replyingTo.username}...` : t.comments.placeholder} placeholderTextColor="#666" multiline maxLength={500} />
+              {!commentText.trim()
+                ? <VoiceRecorder onStart={pauseFeed} onSend={(uri, seconds) => handleCommentSubmit({ uri, seconds })} />
+                : (
               <TouchableOpacity style={[styles.sendCommentButton, (!commentText.trim() || submittingComment) && styles.sendCommentButtonDisabled]} onPress={handleCommentSubmit} disabled={!commentText.trim() || submittingComment} activeOpacity={0.7}>
                 {submittingComment ? <ActivityIndicator size="small" color="#000" /> : <Feather name="send" size={20} color="#000" />}
               </TouchableOpacity>
+              )}
             </View>
           </View>
         </View>
