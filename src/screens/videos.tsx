@@ -83,6 +83,14 @@ function cdnVideoUrl(url: string | null | undefined): string {
   return url;
 }
 
+// ⚡ Small still picture of a video (its first frame), made by Cloudinary from the video link.
+function videoPosterUrl(url: string | null | undefined): string {
+  if (!url || !url.includes('cloudinary.com') || !url.includes('/video/upload/')) return '';
+  return url.split('?')[0]
+    .replace('/video/upload/', '/video/upload/so_0,w_360,c_limit,q_auto:low/')
+    .replace(/\.(mp4|mov|webm|m4v|mkv|3gp|avi)$/i, '') + '.jpg';
+}
+
 // ── Warm-up ─────────────────────────────────────────────────────────────
 // Asks for just the first 2 KB of the videos coming up. Cloudinary builds the smaller (data-saver) version the first
 // time anyone asks for it, and that first request is the slow one. Doing it early means the video is ready when reached.
@@ -260,8 +268,8 @@ function prefetchMusic(urls: string[]) {
 const videoBufferConfig = () => NET_IS_SLOW
   ? { minBufferMs: 1500, maxBufferMs: 4000, bufferForPlaybackMs: 1000, bufferForPlaybackAfterRebufferMs: 2500 }
   : NET_IS_CELLULAR
-    ? { minBufferMs: 2000, maxBufferMs: 6000, bufferForPlaybackMs: 1000, bufferForPlaybackAfterRebufferMs: 2500 }
-    : { minBufferMs: 3000, maxBufferMs: 10000, bufferForPlaybackMs: 1500, bufferForPlaybackAfterRebufferMs: 3000 };
+    ? { minBufferMs: 2000, maxBufferMs: 6000, bufferForPlaybackMs: 700, bufferForPlaybackAfterRebufferMs: 2500 }
+    : { minBufferMs: 3000, maxBufferMs: 10000, bufferForPlaybackMs: 500, bufferForPlaybackAfterRebufferMs: 3000 };
 
 // Returns the best URI to play RIGHT NOW (local if already cached, remote
 // otherwise) and kicks off a background download to populate the cache for
@@ -1020,6 +1028,8 @@ const VideoPost = memo(function VideoPost({
   const [retryKey,    setRetryKey]    = useState(0);         // changing it reloads the player
   const [reconnecting, setReconnecting] = useState(false);   // 'poor connection' — we are retrying quietly
   const [buffering,   setBuffering]   = useState(false);
+  const [hasFrame,    setHasFrame]    = useState(false);   // ⚡ false = the video has nothing on screen yet
+  const posterUri = videoPosterUrl(item.raw_media_url || item.media_url);
   const failCountRef  = useRef(0);
   // ✅ NEW: three-dot menu state
   const [menuVisible,      setMenuVisible]      = useState(false);
@@ -1100,6 +1110,10 @@ const VideoPost = memo(function VideoPost({
   useEffect(() => {
     if (!isActive && !preload && !keepPrev) { setShouldLoad(false); setPreloadVideo(false); }
   }, [isActive, preload, keepPrev]);
+
+  // ⚡ a new or removed player has drawn nothing yet → show the picture again
+  useEffect(() => { setHasFrame(false); }, [playableUri, retryKey]);
+  useEffect(() => { if (!shouldLoad && !preloadVideo) setHasFrame(false); }, [shouldLoad, preloadVideo]);
 
   // ⚡ only a changed video link replaces what the player is using
   useEffect(() => {
@@ -1260,7 +1274,7 @@ const VideoPost = memo(function VideoPost({
             rate={playbackRate}
             volume={item.original_volume ?? 1}
             onLoad={handleLoad}
-            onProgress={handleProgress}
+            onProgress={(p: any) => { if (!hasFrame && p?.currentTime > 0) setHasFrame(true); handleProgress(p); }}
             onEnd={handleEnd}
             onError={(err) => {
               console.log('Video error:', err);
@@ -1290,7 +1304,7 @@ const VideoPost = memo(function VideoPost({
               setVideoError(true);
             }}
             onBuffer={({ isBuffering }: any) => setBuffering(!!isBuffering)}
-            onReadyForDisplay={() => { failCountRef.current = 0; setReconnecting(false); }}
+            onReadyForDisplay={() => { setHasFrame(true); failCountRef.current = 0; setReconnecting(false); }}
             ignoreSilentSwitch="ignore"
             disableFocus
             mixWithOthers="mix"
@@ -1335,7 +1349,15 @@ const VideoPost = memo(function VideoPost({
             <ActivityIndicator size="large" color="#00ff88" />
           </View>
         )}
-        {buffering && shouldLoad && !videoError && !reconnecting && (
+        {/* ⚡ until the video appears: show the post's picture with a loading circle instead of black */}
+        {!hasFrame && !videoError && (
+          <View pointerEvents="none" style={{ position: 'absolute', top: 0, left: 0, width, height, justifyContent: 'center', alignItems: 'center' }}>
+            {!!posterUri && <Image source={{ uri: posterUri }} style={{ position: 'absolute', width, height }} resizeMode="contain" blurRadius={2} fadeDuration={0} />}
+            <ActivityIndicator size="large" color="#ffffff" />
+            {reconnecting && <Text style={{ color: '#ffffff', fontSize: 12, marginTop: 10 }}>Poor connection — retrying…</Text>}
+          </View>
+        )}
+        {hasFrame && buffering && shouldLoad && !videoError && !reconnecting && (
           <View pointerEvents="none" style={{ position: 'absolute', alignSelf: 'center', top: '46%' }}>
             <ActivityIndicator size="small" color="#ffffff" />
           </View>
@@ -3227,6 +3249,14 @@ export default function VideosScreen() {
     const tm = setTimeout(() => { saveVideosInOrder(urls); }, 1500);   // let the video being watched start first
     return () => clearTimeout(tm);
   }, [preloadPlan, isOffline]);
+
+  // ⚡ fetch the still pictures of the coming videos early (very small files)
+  useEffect(() => {
+    preloadPlan.warm.forEach((u: string) => {
+      const pic = videoPosterUrl((displayedFeedItems as any[]).find(i => i.media_url === u)?.raw_media_url || u);
+      if (pic) Image.prefetch(pic).catch(() => {});
+    });
+  }, [preloadPlan]);
 
   // ✅ NEW: get the songs of the next few posts ready BEFORE they appear (fewer on mobile data)
   useEffect(() => {
