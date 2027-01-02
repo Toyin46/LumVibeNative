@@ -56,7 +56,7 @@ async function fetchWithTimeout(input: RequestInfo, init?: RequestInit, ms = 150
   } catch (e) { clearTimeout(timer); throw e; }
 }
 
-const FEED_POST_SELECT = 'id,user_id,caption,media_url,media_urls,shares_count,music_id,watermarked_url,media_type,views_count,coins_received,comments_count,saved_by,liked_by,location,music_name,music_artist,music_url,music_volume,original_volume,music_start_offset_ms,music_end_offset_ms,voice_duration,created_at,has_watermark,applied_filter,video_effect,video_filter_tint,playback_rate,vibe_type,cloudinary_public_id,is_published,marketplace_listing_id,marketplace_price,marketplace_title';
+const FEED_POST_SELECT = 'id,user_id,caption,media_url,media_urls,shares_count,music_id,watermarked_url,media_type,views_count,coins_received,comments_count,likes_count,saved_by,liked_by,location,music_name,music_artist,music_url,music_volume,original_volume,music_start_offset_ms,music_end_offset_ms,voice_duration,created_at,has_watermark,applied_filter,video_effect,video_filter_tint,playback_rate,vibe_type,cloudinary_public_id,is_published,marketplace_listing_id,marketplace_price,marketplace_title';
 const SEEN_BOOSTS = new Set<string>();   // boosted posts already counted for this person in this session
 
 // ── Data saver ───────────────────────────────────────────────────────────
@@ -326,7 +326,7 @@ async function saveVideosInOrder(urls: string[]) {
 }
 
 // ⚡ The last feed, saved on the phone, so videos can show the moment the app opens.
-const FEED_SNAPSHOT_FILE = FileSystem.cacheDirectory + 'feed-snapshot.json';
+const FEED_SNAPSHOT_FILE = FileSystem.cacheDirectory + 'feed-snapshot-v2.json';
 const FEED_SNAPSHOT_ITEMS = 12;
 
 export const PAYSTACK_PUBLIC_KEY = 'pk_test_e621a586c2029ce1345fd07fcb8d454882a4098c';
@@ -1786,6 +1786,7 @@ const VideoPost = memo(function VideoPost({
 }, (prev, next) =>
   prev.item.id              === next.item.id &&
   prev.item.likes_count     === next.item.likes_count &&
+  prev.item.liked_by?.length === next.item.liked_by?.length &&
   prev.item.comments_count  === next.item.comments_count &&
   prev.item.coins_received  === next.item.coins_received &&
   prev.item.shares_count    === next.item.shares_count &&
@@ -2319,6 +2320,7 @@ const MediaPost = memo(function MediaPost({
 }, (prev, next) =>
   prev.item.id             === next.item.id &&
   prev.item.likes_count    === next.item.likes_count &&
+  prev.item.liked_by?.length === next.item.liked_by?.length &&
   prev.item.comments_count === next.item.comments_count &&
   prev.item.coins_received === next.item.coins_received &&
   prev.activePostId        === next.activePostId &&
@@ -2607,30 +2609,32 @@ export default function VideosScreen() {
 
       const [usersResult, likesResult, commentsResult, followingResult] = await Promise.all([
         supabase.from('users').select('id, username, display_name, avatar_url, followers_count').in('id', userIds),
-        supabase.from('likes').select('post_id, user_id').in('post_id', postIds),
+        userId ? supabase.from('likes').select('post_id').eq('user_id', userId).in('post_id', postIds) : Promise.resolve({ data: [] as any[], error: null }),   // which of these I liked
         supabase.from('comments').select('post_id').in('post_id', postIds).is('parent_comment_id', null),
         userId ? supabase.from('follows').select('following_id').eq('follower_id', userId) : Promise.resolve({ data: [] }),
       ]);
 
+      // ⚡ a failed request must never look like "0 likes": keep what is on screen and try again later
+      const failed = (usersResult as any).error || (likesResult as any).error || (followingResult as any).error;
+      if (failed) throw failed;
+
       const usersMap = new Map<string, any>(); usersResult.data?.forEach(u => usersMap.set(u.id, u));
-      const likesMap = new Map<string, { count: number; users: string[] }>();
-      likesResult.data?.forEach(like => { const existing = likesMap.get(like.post_id) || { count: 0, users: [] }; existing.count++; existing.users.push(like.user_id); likesMap.set(like.post_id, existing); });
+      const myLikes = new Set<string>((likesResult.data || []).map((l: any) => l.post_id));
       const commentsMap = new Map<string, number>();
       commentsResult.data?.forEach(c => { commentsMap.set(c.post_id, (commentsMap.get(c.post_id) || 0) + 1); });
       const followingSet = new Set<string>();
       (followingResult as any).data?.forEach((f: any) => followingSet.add(f.following_id));
 
       const formattedPosts: Post[] = postsData.map((p: any) => {
-        const likes    = likesMap.get(p.id) || { count: 0, users: [] };
         const postUser = usersMap.get(p.user_id);
         return {
           id: p.id, user_id: p.user_id,
           username: postUser?.username || 'unknown', display_name: postUser?.display_name || 'Unknown',
           user_photo_url: postUser?.avatar_url, media_type: p.media_type ?? null,
           media_url: p.media_type === 'video' ? cdnVideoUrl(p.media_url) : p.media_url, raw_media_url: p.media_url, caption: p.caption || '',
-          likes_count: likes.count, comments_count: p.comments_count ?? commentsMap.get(p.id) ?? 0,
+          likes_count: p.likes_count || 0, comments_count: p.comments_count ?? commentsMap.get(p.id) ?? 0,
           views_count: p.views_count || 0, coins_received: p.coins_received || 0,
-          liked_by: likes.users, location: p.location,
+          liked_by: userId && myLikes.has(p.id) ? [userId] : [], location: p.location,
           music_name: p.music_name, music_artist: p.music_artist,
           music_url: p.music_url || null,
           music_volume: p.music_volume ?? null,
@@ -2815,7 +2819,13 @@ export default function VideosScreen() {
           ).catch(e => console.warn('Push notify (like) failed:', e));
         }
       }
-    } catch (error: any) { await loadVideos(); }
+    } catch (error: any) {
+      if (!isLiked && error?.code === '23505') return;   // already liked on the server: leave the heart on
+      // ⚡ did not save → put this one post back exactly as it was
+      const undo = (p: Post) => p.id !== post.id ? p : { ...p, likes_count: post.likes_count, liked_by: post.liked_by };
+      setPosts(prev => prev.map(undo));
+      setFeedItems(prev => prev.map(item => (!isAd(item) && !isWinnerCard(item)) ? undo(item as Post) : item));
+    }
   }, [userId, userProfile]);
 
   const handleGift = useCallback((post: Post) => { setGiftRecipientPost(post); setCustomGiftMode(false); setCustomGiftAmount(''); setGiftModalVisible(true); }, []);
